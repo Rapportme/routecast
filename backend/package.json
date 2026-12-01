@@ -1,0 +1,24 @@
+{
+  "name": "routecast-backend",
+  "version": "1.0.0",
+  "description": "",
+  "main": "index.js",
+  "scripts": {
+    "test": "echo \"Error: no test specified\" && exit 1",
+    "start": "node --no-warnings src/server.js"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "type": "module",
+  "dependencies": {
+    "@fastify/cors": "^11.3.1",
+    "@fastify/multipart": "^10.1.6",
+    "@fastify/rate-limit": "^11.2.1",
+    "@fastify/static": "^10.1.8",
+    "bcryptjs": "^3.0.3",
+    "fastify": "^5.12.7",
+    "jose": "^6.2.14",
+    "nodemailer": "^10.3.1"
+  }
+}

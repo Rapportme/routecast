@@ -1,0 +1,7 @@
+node_modules/
+backend/data/
+android/.gradle/
+android/build/
+android/app/build/
+*.jks
+.env

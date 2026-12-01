@@ -1,0 +1,305 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0B1530">
+<title>Routecast · Capture stops</title>
+<link rel="icon" href="/icon.png">
+<style>
+@font-face{font-family:"Space Grotesk";font-weight:400;src:url(/fonts/SG-400.ttf)}
+@font-face{font-family:"Space Grotesk";font-weight:600;src:url(/fonts/SG-600.ttf)}
+@font-face{font-family:"Space Grotesk";font-weight:700;src:url(/fonts/SG-700.ttf)}
+@font-face{font-family:"IBM Plex Mono";font-weight:500;src:url(/fonts/PlexMono-500.ttf)}
+@font-face{font-family:"Noto Sans Malayalam";font-weight:400;src:url(/fonts/NSM-400.ttf)}
+:root{--navy:#0B1530;--panel:#101C3F;--line:#24345F;--blue:#2F6BFF;--lime:#C6FF3D;--slate:#8C98B8;--soft:#C9D1E6;--red:#FF8A7A}
+*{box-sizing:border-box}
+html,body{margin:0;background:var(--navy);color:#fff;font-family:"Space Grotesk","Noto Sans Malayalam",system-ui,sans-serif;font-size:16px;line-height:1.4}
+main{max-width:560px;margin:0 auto;padding:16px 16px 48px;display:flex;flex-direction:column;gap:16px}
+header{display:flex;justify-content:space-between;align-items:center;gap:12px}
+header img{height:26px}
+.label{font-family:"IBM Plex Mono",monospace;font-size:12px;letter-spacing:.14em;text-transform:uppercase;color:var(--slate)}
+h1{margin:0;font-size:26px;line-height:1.1;letter-spacing:-.02em}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:16px;display:flex;flex-direction:column;gap:12px}
+label{display:flex;flex-direction:column;gap:6px;font-size:14px;color:var(--soft)}
+input,select{width:100%;min-height:48px;padding:10px 12px;border-radius:8px;border:1px solid var(--line);background:#060D21;color:#fff;font:inherit;font-size:17px}
+input:focus,select:focus,button:focus-visible{outline:2px solid var(--blue);outline-offset:2px}
+button{min-height:48px;padding:10px 16px;border-radius:8px;border:1px solid var(--line);background:transparent;color:#fff;font:inherit;font-weight:600;cursor:pointer}
+button.primary{background:var(--lime);border-color:var(--lime);color:var(--navy);font-size:19px;min-height:60px}
+button.blue{background:var(--blue);border-color:var(--blue)}
+button.small{min-height:44px;padding:6px 12px;font-size:14px;font-weight:400}
+button:disabled{opacity:.45;cursor:not-allowed}
+.row{display:flex;gap:10px;flex-wrap:wrap}
+.row>*{flex:1 1 140px;min-width:0}
+.gps{display:flex;justify-content:space-between;align-items:baseline;gap:12px;flex-wrap:wrap}
+.gps b{font-family:"IBM Plex Mono",monospace;font-size:17px;font-weight:500}
+.ok{color:var(--lime)}.warn{color:#FFD166}.bad{color:var(--red)}
+.msg{min-height:22px;font-size:15px}
+ol{list-style:none;margin:0;padding:0;display:flex;flex-direction:column}
+li{display:flex;gap:12px;align-items:center;padding:12px 0;border-top:1px solid var(--line)}
+li .n{font-family:"IBM Plex Mono",monospace;color:var(--slate);width:28px;flex:none}
+li .t{flex:1;min-width:0}
+li .t b{display:block;overflow-wrap:anywhere}
+li .t span{font-size:13px;color:var(--slate);font-family:"IBM Plex Mono",monospace}
+li .a{display:flex;gap:6px;flex:none}
+.hide{display:none!important}
+.pending{color:#FFD166;font-size:14px}
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <img src="/logo-navy.png" alt="Routecast">
+    <button class="small hide" id="logout" type="button">Log out</button>
+  </header>
+
+  <section id="loginView" class="card hide">
+    <h1>Capture stops</h1>
+    <div>Log in with your Routecast dashboard account.</div>
+    <form id="loginForm" style="display:flex;flex-direction:column;gap:12px">
+      <label>Email<input id="email" type="email" autocomplete="username" required></label>
+      <label>Password<input id="password" type="password" autocomplete="current-password" required></label>
+      <button class="blue" type="submit">Log in</button>
+      <div class="msg bad" id="loginMsg" role="alert"></div>
+    </form>
+  </section>
+
+  <div id="appView" class="hide" style="display:flex;flex-direction:column;gap:16px">
+    <section class="card">
+      <div class="label">Route</div>
+      <select id="route" aria-label="Route"></select>
+      <button class="small" id="newRouteBtn" type="button">+ New route</button>
+      <form id="newRoute" class="hide" style="display:flex;flex-direction:column;gap:10px">
+        <div class="row">
+          <label>Route number<input id="rCode" placeholder="5" required></label>
+          <label>Route name<input id="rName" placeholder="Vyttila → Aluva" required></label>
+        </div>
+        <button class="blue" type="submit">Add route</button>
+      </form>
+    </section>
+
+    <section class="card">
+      <div class="label">Your position</div>
+      <div class="gps">
+        <b id="coords">Waiting for GPS…</b>
+        <span id="acc" class="warn"></span>
+      </div>
+      <div id="gpsHelp" style="font-size:14px;color:var(--soft)">Stand at the stop, or tap save as the bus halts there. Wait for the accuracy to turn green.</div>
+    </section>
+
+    <form class="card" id="stopForm">
+      <div class="label">New stop at this position</div>
+      <label>Stop name (English)<input id="nameEn" placeholder="Edappally" autocomplete="off" required></label>
+      <label>Stop name (Malayalam)<input id="nameMl" placeholder="ഇടപ്പള്ളി" autocomplete="off" lang="ml"></label>
+      <label>Announce within (metres)<input id="radius" type="number" inputmode="numeric" min="20" max="500" value="60"></label>
+      <button class="primary" id="saveBtn" type="submit" disabled>Save stop here</button>
+      <div class="msg" id="msg" role="status"></div>
+      <div class="pending hide" id="pending"></div>
+    </form>
+
+    <section class="card">
+      <div class="label" id="listLabel">Stops on this route</div>
+      <ol id="stops"></ol>
+      <div id="empty" style="color:var(--slate)">No stops yet. Save the first one above.</div>
+    </section>
+  </div>
+</main>
+
+<script>
+(() => {
+  const $ = (id) => document.getElementById(id);
+  const TOKEN = 'rc_token', QUEUE = 'rc_capture_queue', LAST = 'rc_capture_route';
+  const store = {
+    get(k) { try { return localStorage.getItem(k); } catch { return null; } },
+    set(k, v) { try { v == null ? localStorage.removeItem(k) : localStorage.setItem(k, v); } catch {} },
+  };
+  let token = store.get(TOKEN), fix = null, stops = [], confirmDelete = null;
+
+  const queue = () => { try { return JSON.parse(store.get(QUEUE) || '[]'); } catch { return []; } };
+  const setQueue = (q) => { store.set(QUEUE, q.length ? JSON.stringify(q) : null); showPending(); };
+
+  async function api(path, opts = {}) {
+    const res = await fetch('/api' + path, {
+      method: opts.method || 'GET',
+      headers: { ...(opts.body ? { 'Content-Type': 'application/json' } : {}), ...(token ? { Authorization: 'Bearer ' + token } : {}) },
+      body: opts.body ? JSON.stringify(opts.body) : undefined,
+    });
+    const data = await res.json().catch(() => ({}));
+    if (res.status === 401 && path !== '/auth/login') { logout(); throw new Error('Please log in again'); }
+    if (!res.ok) { const e = new Error(data.error || 'Request failed'); e.status = res.status; throw e; }
+    return data;
+  }
+
+  function show(loggedIn) {
+    $('loginView').classList.toggle('hide', loggedIn);
+    $('appView').classList.toggle('hide', !loggedIn);
+    $('logout').classList.toggle('hide', !loggedIn);
+  }
+  function logout() { token = null; store.set(TOKEN, null); show(false); }
+  $('logout').onclick = logout;
+
+  $('loginForm').onsubmit = async (e) => {
+    e.preventDefault();
+    $('loginMsg').textContent = '';
+    try {
+      const r = await api('/auth/login', { method: 'POST', body: { email: $('email').value, password: $('password').value } });
+      token = r.token; store.set(TOKEN, token); $('password').value = '';
+      start();
+    } catch (err) { $('loginMsg').textContent = err.message; }
+  };
+
+  // ---------- routes ----------
+  async function loadRoutes(selectId) {
+    const routes = await api('/admin/routes');
+    const sel = $('route');
+    sel.innerHTML = '';
+    for (const r of routes) {
+      const o = document.createElement('option');
+      o.value = r.id; o.textContent = r.code + ' · ' + r.name;
+      sel.appendChild(o);
+    }
+    const want = selectId || store.get(LAST);
+    if (want && routes.some((r) => String(r.id) === String(want))) sel.value = want;
+    $('newRoute').classList.toggle('hide', routes.length > 0);
+    $('newRouteBtn').classList.toggle('hide', routes.length === 0);
+    await loadStops();
+  }
+  $('route').onchange = () => { store.set(LAST, $('route').value); loadStops(); };
+  $('newRouteBtn').onclick = () => $('newRoute').classList.toggle('hide');
+  $('newRoute').onsubmit = async (e) => {
+    e.preventDefault();
+    try {
+      const r = await api('/admin/routes', { method: 'POST', body: { code: $('rCode').value.trim(), name: $('rName').value.trim() } });
+      $('rCode').value = ''; $('rName').value = '';
+      store.set(LAST, String(r.id));
+      await loadRoutes(r.id);
+      say('Route added.', 'ok');
+    } catch (err) { say(err.message, 'bad'); }
+  };
+
+  // ---------- stops ----------
+  async function loadStops() {
+    const id = $('route').value;
+    stops = id ? await api('/admin/stops?route_id=' + encodeURIComponent(id)) : [];
+    renderStops();
+    updateSave();
+  }
+  function renderStops() {
+    const ol = $('stops');
+    ol.innerHTML = '';
+    $('empty').classList.toggle('hide', stops.length > 0);
+    $('listLabel').textContent = 'Stops on this route (' + stops.length + ')';
+    stops.forEach((s, i) => {
+      const li = document.createElement('li');
+      const n = document.createElement('div'); n.className = 'n'; n.textContent = String(i + 1).padStart(2, '0');
+      const t = document.createElement('div'); t.className = 't';
+      const b = document.createElement('b'); b.textContent = s.name_en + (s.name_ml ? ' · ' + s.name_ml : '');
+      const c = document.createElement('span'); c.textContent = Number(s.lat).toFixed(5) + ', ' + Number(s.lng).toFixed(5) + ' · ' + s.radius_m + ' m';
+      t.append(b, c);
+      const a = document.createElement('div'); a.className = 'a';
+      const move = document.createElement('button'); move.type = 'button'; move.className = 'small'; move.textContent = 'Move here';
+      move.setAttribute('aria-label', 'Move ' + s.name_en + ' to my position');
+      move.disabled = !fix;
+      move.onclick = async () => {
+        if (!fix) return;
+        try { await api('/admin/stops/' + s.id, { method: 'PATCH', body: { lat: fix.lat, lng: fix.lng } }); say(s.name_en + ' moved to your position.', 'ok'); await loadStops(); }
+        catch (err) { say(err.message, 'bad'); }
+      };
+      const del = document.createElement('button'); del.type = 'button'; del.className = 'small';
+      const armed = confirmDelete === s.id;
+      del.textContent = armed ? 'Sure?' : 'Delete';
+      if (armed) del.style.borderColor = del.style.color = 'var(--red)';
+      del.setAttribute('aria-label', (armed ? 'Confirm delete ' : 'Delete ') + s.name_en);
+      del.onclick = async () => {
+        if (confirmDelete !== s.id) { confirmDelete = s.id; renderStops(); setTimeout(() => { if (confirmDelete === s.id) { confirmDelete = null; renderStops(); } }, 4000); return; }
+        confirmDelete = null;
+        try { await api('/admin/stops/' + s.id, { method: 'DELETE' }); say(s.name_en + ' deleted.', 'ok'); await loadStops(); }
+        catch (err) { say(err.message, 'bad'); }
+      };
+      a.append(move, del);
+      li.append(n, t, a);
+      ol.appendChild(li);
+    });
+  }
+
+  function say(text, cls) { const m = $('msg'); m.textContent = text; m.className = 'msg ' + (cls || ''); }
+  function updateSave() { $('saveBtn').disabled = !(fix && $('route').value); }
+  function showPending() {
+    const n = queue().length;
+    $('pending').classList.toggle('hide', n === 0);
+    $('pending').textContent = n ? n + ' stop' + (n > 1 ? 's' : '') + ' saved on this phone, waiting for signal.' : '';
+  }
+
+  $('stopForm').onsubmit = async (e) => {
+    e.preventDefault();
+    if (!fix || !$('route').value) return;
+    const body = {
+      route_id: Number($('route').value), name_en: $('nameEn').value.trim(), name_ml: $('nameMl').value.trim(),
+      lat: Number(fix.lat.toFixed(6)), lng: Number(fix.lng.toFixed(6)), radius_m: Number($('radius').value) || 60,
+    };
+    if (!body.name_en) return;
+    $('saveBtn').disabled = true;
+    try {
+      await api('/admin/stops', { method: 'POST', body });
+      say('Saved ' + body.name_en + ' (±' + Math.round(fix.acc) + ' m).', 'ok');
+      await loadStops();
+    } catch (err) {
+      if (err.status) { say(err.message, 'bad'); updateSave(); return; }
+      setQueue([...queue(), body]);                      // no signal: keep it and retry
+      say('No signal. ' + body.name_en + ' is kept on this phone and will upload later.', 'warn');
+    }
+    $('nameEn').value = ''; $('nameMl').value = ''; $('nameEn').focus();
+    updateSave();
+  };
+
+  let flushing = false;
+  async function flush() {
+    if (flushing || !token) return;
+    flushing = true;
+    try {
+      let q = queue();
+      while (q.length) {
+        try { await api('/admin/stops', { method: 'POST', body: q[0] }); }
+        catch (err) { if (!err.status) break; }          // still offline: stop. Rejected by server: drop it.
+        q = q.slice(1); setQueue(q);
+      }
+      if (!q.length && stops) await loadStops().catch(() => {});
+    } finally { flushing = false; }
+  }
+  window.addEventListener('online', flush);
+  setInterval(flush, 30000);
+
+  // ---------- GPS ----------
+  function watch() {
+    if (!navigator.geolocation) { $('coords').textContent = 'This phone has no GPS in the browser'; return; }
+    navigator.geolocation.watchPosition((p) => {
+      fix = { lat: p.coords.latitude, lng: p.coords.longitude, acc: p.coords.accuracy };
+      $('coords').textContent = fix.lat.toFixed(5) + ', ' + fix.lng.toFixed(5);
+      const a = Math.round(fix.acc);
+      $('acc').textContent = '±' + a + ' m' + (a <= 15 ? ' · good' : a <= 40 ? ' · fair' : ' · poor, wait');
+      $('acc').className = a <= 15 ? 'ok' : a <= 40 ? 'warn' : 'bad';
+      $('gpsHelp').textContent = 'Stand at the stop, or tap save as the bus halts there. Wait for the accuracy to turn green.';
+      updateSave();
+      document.querySelectorAll('#stops button[aria-label^="Move"]').forEach((b) => { b.disabled = false; });
+    }, (err) => {
+      $('coords').textContent = err.code === 1 ? 'Location is blocked' : 'No GPS fix yet';
+      $('acc').textContent = '';
+      $('gpsHelp').textContent = err.code === 1
+        ? 'Allow location for this site in your browser settings, then reload.'
+        : 'Go outside or near a window and keep this page open.';
+    }, { enableHighAccuracy: true, maximumAge: 2000, timeout: 20000 });
+  }
+
+  async function start() {
+    show(true);
+    showPending();
+    try { await loadRoutes(); flush(); }
+    catch (err) { if (token) say(err.message, 'bad'); }
+  }
+
+  if (token) start(); else show(false);
+  watch();
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,784 @@
+// Routecast backend — one Node process: API, media files, dashboard and player hosting.
+import Fastify from 'fastify';
+import multipart from '@fastify/multipart';
+import fastifyStatic from '@fastify/static';
+import cors from '@fastify/cors';
+import rateLimit from '@fastify/rate-limit';
+import bcrypt from 'bcryptjs';
+import { SignJWT, jwtVerify } from 'jose';
+import nodemailer from 'nodemailer';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { pipeline } from 'node:stream/promises';
+import { fileURLToPath } from 'node:url';
+import { openDb, getSettings } from './db.js';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const ROOT = path.resolve(__dirname, '..', '..');
+
+// ---------- config ----------
+const env = process.env;
+const DATA_DIR = path.resolve(env.DATA_DIR || path.join(ROOT, 'backend', 'data'));
+const MEDIA_DIR = path.join(DATA_DIR, 'media');
+const DASHBOARD_DIR = path.resolve(env.DASHBOARD_DIR || path.join(ROOT, 'dashboard', 'dist'));
+const PLAYER_DIR = path.resolve(env.PLAYER_DIR || path.join(ROOT, 'player'));
+const WEBSITE_DIR = env.WEBSITE_DIR ? path.resolve(env.WEBSITE_DIR) : null; // only for local testing
+const PORT = Number(env.PORT || 8090);
+const HOST = env.HOST || '127.0.0.1';
+const ALLOWED_ORIGINS = (env.ALLOWED_ORIGINS || 'https://routecast.in,https://www.routecast.in')
+  .split(',').map((s) => s.trim()).filter(Boolean);
+const NOTIFY_EMAIL = env.NOTIFY_EMAIL || 'hello@routecast.in';
+const TZ = 'Asia/Kolkata';
+
+fs.mkdirSync(MEDIA_DIR, { recursive: true });
+const db = openDb(DATA_DIR);
+
+// JWT secret: from env, else generated once and kept in the data folder.
+function loadSecret() {
+  if (env.JWT_SECRET) return env.JWT_SECRET;
+  const f = path.join(DATA_DIR, '.jwt-secret');
+  if (!fs.existsSync(f)) fs.writeFileSync(f, crypto.randomBytes(48).toString('hex'), { mode: 0o600 });
+  return fs.readFileSync(f, 'utf8').trim();
+}
+const JWT_KEY = new TextEncoder().encode(loadSecret());
+
+const mailer = env.SMTP_HOST
+  ? nodemailer.createTransport({
+      host: env.SMTP_HOST,
+      port: Number(env.SMTP_PORT || 465),
+      secure: Number(env.SMTP_PORT || 465) === 465,
+      auth: { user: env.SMTP_USER, pass: env.SMTP_PASS },
+    })
+  : null;
+
+// ---------- helpers ----------
+const todayIST = () => new Intl.DateTimeFormat('en-CA', { timeZone: TZ }).format(new Date()); // YYYY-MM-DD
+const isDate = (s) => typeof s === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(s);
+const newKey = () => 'rc_' + crypto.randomBytes(18).toString('base64url');
+const one = (sql, ...a) => db.prepare(sql).get(...a);
+const all = (sql, ...a) => db.prepare(sql).all(...a);
+const run = (sql, ...a) => db.prepare(sql).run(...a);
+
+function httpError(code, message) {
+  const e = new Error(message);
+  e.statusCode = code;
+  return e;
+}
+
+function haversineM(lat1, lng1, lat2, lng2) {
+  const R = 6371000, toR = (d) => (d * Math.PI) / 180;
+  const dLat = toR(lat2 - lat1), dLng = toR(lng2 - lng1);
+  const a = Math.sin(dLat / 2) ** 2 + Math.cos(toR(lat1)) * Math.cos(toR(lat2)) * Math.sin(dLng / 2) ** 2;
+  return 2 * R * Math.asin(Math.sqrt(a));
+}
+
+function mediaUrl(file) {
+  return file ? `/media/${file}` : null;
+}
+
+// ---------- app ----------
+const app = Fastify({
+  logger: { level: env.LOG_LEVEL || 'info' },
+  bodyLimit: 5 * 1024 * 1024,
+  trustProxy: true,
+});
+
+await app.register(cors, {
+  origin: (origin, cb) => {
+    if (!origin) return cb(null, true);
+    cb(null, ALLOWED_ORIGINS.includes(origin) || /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(origin));
+  },
+});
+await app.register(rateLimit, { global: false });
+await app.register(multipart, { limits: { fileSize: 300 * 1024 * 1024, files: 1 } });
+
+app.setErrorHandler((err, req, reply) => {
+  const code = err.statusCode || 500;
+  if (code >= 500) req.log.error(err);
+  reply.code(code).send({ error: code >= 500 ? 'Server error' : err.message });
+});
+
+// ---------- auth ----------
+async function signToken(user) {
+  return new SignJWT({ uid: user.id, role: user.role })
+    .setProtectedHeader({ alg: 'HS256' })
+    .setIssuedAt()
+    .setExpirationTime('14d')
+    .sign(JWT_KEY);
+}
+
+async function requireUser(req) {
+  const h = req.headers.authorization || '';
+  const token = h.startsWith('Bearer ') ? h.slice(7) : null;
+  if (!token) throw httpError(401, 'Please log in');
+  try {
+    const { payload } = await jwtVerify(token, JWT_KEY);
+    const user = one('SELECT id, email, name, role FROM users WHERE id = ?', payload.uid);
+    if (!user) throw new Error('gone');
+    req.user = user;
+  } catch {
+    throw httpError(401, 'Session expired, please log in again');
+  }
+}
+
+function requireRole(...roles) {
+  return async (req) => {
+    if (!roles.includes(req.user.role)) throw httpError(403, 'Not allowed for your role');
+  };
+}
+
+async function requireScreen(req) {
+  const key = req.headers['x-device-key'] || req.query.key;
+  const screen = key ? one('SELECT * FROM screens WHERE device_key = ?', String(key)) : null;
+  if (!screen) throw httpError(401, 'Unknown screen key');
+  req.screen = screen;
+}
+
+app.post('/api/auth/login', { config: { rateLimit: { max: 10, timeWindow: '1 minute' } } }, async (req) => {
+  const { email, password } = req.body || {};
+  const user = email ? one('SELECT * FROM users WHERE email = ?', String(email).trim()) : null;
+  if (!user || !bcrypt.compareSync(String(password || ''), user.password_hash)) {
+    throw httpError(401, 'Wrong email or password');
+  }
+  return { token: await signToken(user), user: { id: user.id, email: user.email, name: user.name, role: user.role } };
+});
+
+// ---------- generic CRUD ----------
+// fields: writable columns. filters: allowed ?query filters.
+const RESOURCES = {
+  routes: { table: 'routes', fields: ['code', 'name', 'notes'], order: 'code', roles: ['admin', 'tech', 'sales'] },
+  stops: {
+    table: 'stops', fields: ['route_id', 'seq', 'name_en', 'name_ml', 'lat', 'lng', 'radius_m'],
+    filters: ['route_id'], order: 'route_id, seq', roles: ['admin', 'tech'],
+  },
+  buses: {
+    table: 'buses', fields: ['reg_no', 'name', 'route_id', 'owner_name', 'owner_phone', 'status', 'notes', 'tracker_imei'],
+    filters: ['route_id', 'status'], order: 'reg_no', roles: ['admin', 'tech', 'sales'],
+  },
+  screens: { table: 'screens', fields: ['bus_id', 'label'], filters: ['bus_id'], order: 'label', roles: ['admin', 'tech'] },
+  advertisers: {
+    table: 'advertisers', fields: ['name', 'contact_name', 'phone', 'email', 'business_type', 'lat', 'lng', 'notes'],
+    order: 'name', roles: ['admin', 'sales'],
+  },
+  creatives: {
+    table: 'creatives', fields: ['advertiser_id', 'title', 'duration_s', 'is_house', 'active'],
+    filters: ['advertiser_id', 'is_house'], order: 'id DESC', roles: ['admin', 'sales'],
+  },
+  bookings: {
+    table: 'bookings',
+    fields: ['advertiser_id', 'creative_id', 'tier', 'bus_id', 'route_id', 'stop_id', 'sponsor_line',
+      'start_date', 'end_date', 'price_month', 'status', 'notes'],
+    filters: ['advertiser_id', 'status', 'tier', 'bus_id', 'route_id'], order: 'start_date DESC, id DESC',
+    roles: ['admin', 'sales'],
+  },
+  enquiries: { table: 'enquiries', fields: ['status'], filters: ['status', 'kind'], order: 'id DESC', roles: ['admin', 'sales'] },
+};
+
+function pick(body, fields) {
+  const out = {};
+  for (const f of fields) if (body && Object.prototype.hasOwnProperty.call(body, f)) {
+    let v = body[f];
+    if (v === '') v = null;
+    out[f] = v;
+  }
+  return out;
+}
+
+const readable = (role, r) => r.roles.includes(role) || role === 'admin';
+
+for (const [name, r] of Object.entries(RESOURCES)) {
+  const base = `/api/admin/${name}`;
+  const guard = { preHandler: [requireUser] };
+  const canWrite = async (req) => { if (!readable(req.user.role, r)) throw httpError(403, 'Not allowed for your role'); };
+
+  app.get(base, guard, async (req) => {
+    const where = [], args = [];
+    for (const f of r.filters || []) if (req.query[f] !== undefined && req.query[f] !== '') { where.push(`${f} = ?`); args.push(req.query[f]); }
+    const sql = `SELECT * FROM ${r.table}${where.length ? ' WHERE ' + where.join(' AND ') : ''} ORDER BY ${r.order} LIMIT 2000`;
+    return decorate(name, all(sql, ...args));
+  });
+
+  app.get(`${base}/:id`, guard, async (req) => {
+    const row = one(`SELECT * FROM ${r.table} WHERE id = ?`, req.params.id);
+    if (!row) throw httpError(404, 'Not found');
+    return decorate(name, [row])[0];
+  });
+
+  if (name !== 'creatives' && name !== 'screens') {
+    app.post(base, { preHandler: [requireUser, canWrite] }, async (req, reply) => {
+      const data = pick(req.body, r.fields);
+      validate(name, data, null);
+      const cols = Object.keys(data);
+      if (!cols.length) throw httpError(400, 'Nothing to save');
+      const res = run(`INSERT INTO ${r.table} (${cols.join(',')}) VALUES (${cols.map(() => '?').join(',')})`, ...cols.map((c) => data[c]));
+      reply.code(201);
+      return decorate(name, [one(`SELECT * FROM ${r.table} WHERE id = ?`, res.lastInsertRowid)])[0];
+    });
+  }
+
+  app.patch(`${base}/:id`, { preHandler: [requireUser, canWrite] }, async (req) => {
+    const existing = one(`SELECT * FROM ${r.table} WHERE id = ?`, req.params.id);
+    if (!existing) throw httpError(404, 'Not found');
+    const data = pick(req.body, r.fields);
+    validate(name, data, existing);
+    const cols = Object.keys(data);
+    if (cols.length) run(`UPDATE ${r.table} SET ${cols.map((c) => `${c} = ?`).join(',')} WHERE id = ?`, ...cols.map((c) => data[c]), req.params.id);
+    return decorate(name, [one(`SELECT * FROM ${r.table} WHERE id = ?`, req.params.id)])[0];
+  });
+
+  app.delete(`${base}/:id`, { preHandler: [requireUser, canWrite] }, async (req) => {
+    const row = one(`SELECT * FROM ${r.table} WHERE id = ?`, req.params.id);
+    if (!row) throw httpError(404, 'Not found');
+    run(`DELETE FROM ${r.table} WHERE id = ?`, req.params.id);
+    if (name === 'creatives' && row.file) fs.rm(path.join(MEDIA_DIR, row.file), { force: true }, () => {});
+    return { ok: true };
+  });
+}
+
+function decorate(name, rows) {
+  if (name === 'creatives') return rows.map((r) => ({ ...r, url: mediaUrl(r.file) }));
+  if (name === 'stops') return rows.map((r) => ({ ...r, audio_url: mediaUrl(r.audio_file) }));
+  if (name === 'screens') {
+    const now = Date.now();
+    return rows.map((r) => ({
+      ...r,
+      online: r.last_seen ? now - Date.parse(r.last_seen + 'Z') < 5 * 60 * 1000 : false,
+      status: r.status_json ? safeJson(r.status_json) : null,
+    }));
+  }
+  return rows;
+}
+
+function safeJson(s) { try { return JSON.parse(s); } catch { return null; } }
+
+// ---------- validation ----------
+function validate(name, d, existing) {
+  const m = { ...(existing || {}), ...d };
+  const need = (f, label) => { if (m[f] === undefined || m[f] === null || m[f] === '') throw httpError(400, `${label} is required`); };
+  if (name === 'routes') { need('code', 'Route number'); need('name', 'Route name'); }
+  if (name === 'stops') {
+    need('route_id', 'Route'); need('name_en', 'Stop name'); need('lat', 'Latitude'); need('lng', 'Longitude');
+    if (m.seq === undefined || m.seq === null) {
+      const r = one('SELECT COALESCE(MAX(seq), 0) + 1 AS n FROM stops WHERE route_id = ?', m.route_id);
+      d.seq = r.n;
+    }
+  }
+  if (name === 'buses') { need('reg_no', 'Registration number'); if (d.reg_no) d.reg_no = String(d.reg_no).toUpperCase().replace(/\s+/g, ' ').trim(); }
+  if (name === 'advertisers') need('name', 'Advertiser name');
+  if (name === 'bookings') {
+    need('advertiser_id', 'Advertiser'); need('tier', 'Tier'); need('start_date', 'Start date'); need('end_date', 'End date');
+    if (!isDate(m.start_date) || !isDate(m.end_date)) throw httpError(400, 'Dates must be YYYY-MM-DD');
+    if (m.end_date < m.start_date) throw httpError(400, 'End date is before start date');
+    if (m.tier === 'sponsor') { need('stop_id', 'Stop'); need('sponsor_line', 'Sponsor line'); }
+    else need('creative_id', 'Ad creative');
+    if (m.creative_id) {
+      const c = one('SELECT advertiser_id FROM creatives WHERE id = ?', m.creative_id);
+      if (!c) throw httpError(400, 'Creative not found');
+      if (c.advertiser_id && Number(c.advertiser_id) !== Number(m.advertiser_id)) throw httpError(400, 'That creative belongs to another advertiser');
+    }
+    if (m.price_month === undefined || m.price_month === null) {
+      const s = getSettings(db);
+      d.price_month = Number(m.tier === 'premium' ? s.premium_price : m.tier === 'standard' ? s.standard_price : 0);
+    }
+    if ((m.status || 'active') === 'active' && m.tier !== 'sponsor') checkCapacity(m, existing?.id);
+  }
+}
+
+// Which buses does a booking cover?
+function busesFor(b) {
+  if (b.bus_id) return all("SELECT id, reg_no FROM buses WHERE id = ?", b.bus_id);
+  if (b.route_id) return all("SELECT id, reg_no FROM buses WHERE route_id = ? AND status = 'active'", b.route_id);
+  return all("SELECT id, reg_no FROM buses WHERE status = 'active'");
+}
+
+function usedSlots(busId, tier, start, end, excludeId) {
+  const bus = one('SELECT route_id FROM buses WHERE id = ?', busId);
+  return one(
+    `SELECT COUNT(*) AS n FROM bookings
+     WHERE status = 'active' AND tier = ? AND start_date <= ? AND end_date >= ? AND id IS NOT ?
+       AND (bus_id = ? OR (bus_id IS NULL AND route_id = ?) OR (bus_id IS NULL AND route_id IS NULL))`,
+    tier, end, start, excludeId ?? null, busId, bus?.route_id ?? -1,
+  ).n;
+}
+
+function checkCapacity(b, excludeId) {
+  const s = getSettings(db);
+  const cap = Number(b.tier === 'premium' ? s.premium_slots_per_bus : s.standard_slots_per_bus);
+  const full = busesFor(b).filter((bus) => usedSlots(bus.id, b.tier, b.start_date, b.end_date, excludeId) >= cap);
+  if (full.length) {
+    throw httpError(409, `No ${b.tier} slots left on ${full.map((x) => x.reg_no).join(', ')} for those dates`);
+  }
+}
+
+// ---------- creatives upload ----------
+const MIME_OK = /^(image\/(jpeg|png|webp|gif)|video\/(mp4|webm))$/;
+
+async function saveUpload(part, allow) {
+  if (!allow.test(part.mimetype)) throw httpError(400, `File type ${part.mimetype} isn't supported`);
+  const ext = (path.extname(part.filename || '') || '').toLowerCase().replace(/[^.a-z0-9]/g, '').slice(0, 6);
+  const file = `${Date.now().toString(36)}-${crypto.randomBytes(6).toString('hex')}${ext}`;
+  await pipeline(part.file, fs.createWriteStream(path.join(MEDIA_DIR, file)));
+  if (part.file.truncated) { fs.rmSync(path.join(MEDIA_DIR, file), { force: true }); throw httpError(413, 'File too large'); }
+  return { file, mime: part.mimetype };
+}
+
+async function readMultipart(req, allow) {
+  const fields = {}; let saved = null;
+  for await (const part of req.parts()) {
+    if (part.type === 'file') saved = await saveUpload(part, allow);
+    else fields[part.fieldname] = part.value;
+  }
+  return { fields, saved };
+}
+
+app.post('/api/admin/creatives', { preHandler: [requireUser, requireRole('admin', 'sales')] }, async (req, reply) => {
+  const { fields, saved } = await readMultipart(req, MIME_OK);
+  if (!saved) throw httpError(400, 'Choose an image or video file');
+  const isHouse = fields.is_house === '1' || fields.is_house === 'true' ? 1 : 0;
+  if (!isHouse && !fields.advertiser_id) { fs.rmSync(path.join(MEDIA_DIR, saved.file), { force: true }); throw httpError(400, 'Advertiser is required'); }
+  const s = getSettings(db);
+  const res = run(
+    'INSERT INTO creatives (advertiser_id, title, file, mime, duration_s, is_house) VALUES (?,?,?,?,?,?)',
+    isHouse ? null : Number(fields.advertiser_id), fields.title || 'Untitled', saved.file, saved.mime,
+    Number(fields.duration_s) || Number(s.default_image_seconds) || 15, isHouse,
+  );
+  reply.code(201);
+  return decorate('creatives', [one('SELECT * FROM creatives WHERE id = ?', res.lastInsertRowid)])[0];
+});
+
+app.post('/api/admin/stops/:id/audio', { preHandler: [requireUser, requireRole('admin', 'tech')] }, async (req) => {
+  const stop = one('SELECT * FROM stops WHERE id = ?', req.params.id);
+  if (!stop) throw httpError(404, 'Stop not found');
+  const { saved } = await readMultipart(req, /^audio\/(mpeg|mp3|mp4|aac|ogg|wav|x-wav|webm)$/);
+  if (!saved) throw httpError(400, 'Choose an audio file');
+  if (stop.audio_file) fs.rm(path.join(MEDIA_DIR, stop.audio_file), { force: true }, () => {});
+  run('UPDATE stops SET audio_file = ? WHERE id = ?', saved.file, stop.id);
+  return decorate('stops', [one('SELECT * FROM stops WHERE id = ?', stop.id)])[0];
+});
+
+app.post('/api/admin/stops/reorder', { preHandler: [requireUser, requireRole('admin', 'tech')] }, async (req) => {
+  const ids = (req.body?.ids || []).map(Number);
+  db.exec('BEGIN');
+  try { ids.forEach((id, i) => run('UPDATE stops SET seq = ? WHERE id = ?', i + 1, id)); db.exec('COMMIT'); }
+  catch (e) { db.exec('ROLLBACK'); throw e; }
+  return { ok: true };
+});
+
+// ---------- screens ----------
+app.post('/api/admin/screens', { preHandler: [requireUser, requireRole('admin', 'tech')] }, async (req, reply) => {
+  const { label, bus_id } = req.body || {};
+  if (!label) throw httpError(400, 'Label is required');
+  const res = run('INSERT INTO screens (label, bus_id, device_key) VALUES (?,?,?)', label, bus_id || null, newKey());
+  reply.code(201);
+  return decorate('screens', [one('SELECT * FROM screens WHERE id = ?', res.lastInsertRowid)])[0];
+});
+
+app.post('/api/admin/screens/:id/rotate-key', { preHandler: [requireUser, requireRole('admin', 'tech')] }, async (req) => {
+  run('UPDATE screens SET device_key = ? WHERE id = ?', newKey(), req.params.id);
+  return decorate('screens', [one('SELECT * FROM screens WHERE id = ?', req.params.id)])[0];
+});
+
+// ---------- users ----------
+app.get('/api/admin/users', { preHandler: [requireUser, requireRole('admin')] }, async () =>
+  all('SELECT id, email, name, role, created_at FROM users ORDER BY name'));
+
+app.post('/api/admin/users', { preHandler: [requireUser, requireRole('admin')] }, async (req, reply) => {
+  const { email, name, role = 'sales', password } = req.body || {};
+  if (!email || !name || !password) throw httpError(400, 'Email, name and password are required');
+  if (String(password).length < 8) throw httpError(400, 'Password needs at least 8 characters');
+  if (one('SELECT id FROM users WHERE email = ?', email)) throw httpError(409, 'That email already has an account');
+  const res = run('INSERT INTO users (email, name, role, password_hash) VALUES (?,?,?,?)', email.trim(), name, role, bcrypt.hashSync(password, 10));
+  reply.code(201);
+  return one('SELECT id, email, name, role FROM users WHERE id = ?', res.lastInsertRowid);
+});
+
+app.patch('/api/admin/users/:id', { preHandler: [requireUser, requireRole('admin')] }, async (req) => {
+  const { name, role, password } = req.body || {};
+  if (name) run('UPDATE users SET name = ? WHERE id = ?', name, req.params.id);
+  if (role) run('UPDATE users SET role = ? WHERE id = ?', role, req.params.id);
+  if (password) {
+    if (String(password).length < 8) throw httpError(400, 'Password needs at least 8 characters');
+    run('UPDATE users SET password_hash = ? WHERE id = ?', bcrypt.hashSync(password, 10), req.params.id);
+  }
+  return one('SELECT id, email, name, role FROM users WHERE id = ?', req.params.id);
+});
+
+app.delete('/api/admin/users/:id', { preHandler: [requireUser, requireRole('admin')] }, async (req) => {
+  if (Number(req.params.id) === req.user.id) throw httpError(400, "You can't delete yourself");
+  run('DELETE FROM users WHERE id = ?', req.params.id);
+  return { ok: true };
+});
+
+app.get('/api/admin/me', { preHandler: [requireUser] }, async (req) => req.user);
+
+app.post('/api/admin/me/password', { preHandler: [requireUser] }, async (req) => {
+  const { current, password } = req.body || {};
+  const u = one('SELECT * FROM users WHERE id = ?', req.user.id);
+  if (!bcrypt.compareSync(String(current || ''), u.password_hash)) throw httpError(400, 'Current password is wrong');
+  if (String(password || '').length < 8) throw httpError(400, 'New password needs at least 8 characters');
+  run('UPDATE users SET password_hash = ? WHERE id = ?', bcrypt.hashSync(password, 10), u.id);
+  return { ok: true };
+});
+
+// ---------- settings ----------
+app.get('/api/admin/settings', { preHandler: [requireUser] }, async () => getSettings(db));
+app.put('/api/admin/settings', { preHandler: [requireUser, requireRole('admin')] }, async (req) => {
+  const s = getSettings(db);
+  for (const [k, v] of Object.entries(req.body || {})) if (k in s) run('UPDATE settings SET value = ? WHERE key = ?', String(v), k);
+  return getSettings(db);
+});
+
+// ---------- inventory & overview ----------
+app.get('/api/admin/inventory', { preHandler: [requireUser] }, async (req) => {
+  const start = isDate(req.query.start) ? req.query.start : todayIST();
+  const end = isDate(req.query.end) ? req.query.end : start;
+  const s = getSettings(db);
+  const pCap = Number(s.premium_slots_per_bus), sCap = Number(s.standard_slots_per_bus);
+  return all("SELECT b.id, b.reg_no, b.name, b.route_id, r.code AS route_code FROM buses b LEFT JOIN routes r ON r.id = b.route_id WHERE b.status = 'active' ORDER BY b.reg_no")
+    .map((b) => ({
+      ...b,
+      premium: { used: usedSlots(b.id, 'premium', start, end), total: pCap },
+      standard: { used: usedSlots(b.id, 'standard', start, end), total: sCap },
+    }));
+});
+
+app.get('/api/admin/overview', { preHandler: [requireUser] }, async () => {
+  const today = todayIST();
+  const s = getSettings(db);
+  const buses = one("SELECT COUNT(*) n FROM buses WHERE status = 'active'").n;
+  const screens = decorate('screens', all('SELECT * FROM screens'));
+  const active = all("SELECT * FROM bookings WHERE status = 'active' AND start_date <= ? AND end_date >= ?", today, today);
+  let premiumSold = 0, standardSold = 0;
+  for (const b of active) {
+    const n = busesFor(b).length;
+    if (b.tier === 'premium') premiumSold += n; else if (b.tier === 'standard') standardSold += n;
+  }
+  const monthly = active.reduce((sum, b) => sum + Number(b.price_month || 0) * Math.max(1, b.tier === 'sponsor' ? 1 : busesFor(b).length), 0);
+  return {
+    today,
+    buses,
+    screens: { total: screens.length, online: screens.filter((x) => x.online).length },
+    bookings_active: active.length,
+    slots: {
+      premium: { sold: premiumSold, total: buses * Number(s.premium_slots_per_bus) },
+      standard: { sold: standardSold, total: buses * Number(s.standard_slots_per_bus) },
+    },
+    revenue_month: monthly,
+    plays_today: one("SELECT COUNT(*) n FROM play_logs WHERE date(played_at, '+5 hours', '+30 minutes') = ?", today).n,
+    enquiries_new: one("SELECT COUNT(*) n FROM enquiries WHERE status = 'new'").n,
+  };
+});
+
+// ---------- reports ----------
+function playsQuery(q) {
+  const where = [], args = [];
+  if (q.advertiser_id) { where.push('p.advertiser_id = ?'); args.push(q.advertiser_id); }
+  if (q.booking_id) { where.push('p.booking_id = ?'); args.push(q.booking_id); }
+  if (q.bus_id) { where.push('p.bus_id = ?'); args.push(q.bus_id); }
+  const from = isDate(q.from) ? q.from : null, to = isDate(q.to) ? q.to : null;
+  if (from) { where.push("date(p.played_at, '+5 hours', '+30 minutes') >= ?"); args.push(from); }
+  if (to) { where.push("date(p.played_at, '+5 hours', '+30 minutes') <= ?"); args.push(to); }
+  return { where: where.length ? 'WHERE ' + where.join(' AND ') : '', args };
+}
+
+app.get('/api/admin/reports/plays', { preHandler: [requireUser] }, async (req) => {
+  const { where, args } = playsQuery(req.query);
+  const total = one(`SELECT COUNT(*) n, COALESCE(SUM(duration_s),0) secs FROM play_logs p ${where}`, ...args);
+  const byDay = all(`SELECT date(p.played_at, '+5 hours', '+30 minutes') day, COUNT(*) n FROM play_logs p ${where} GROUP BY day ORDER BY day`, ...args);
+  const byBus = all(`SELECT p.bus_id, b.reg_no, COUNT(*) n FROM play_logs p LEFT JOIN buses b ON b.id = p.bus_id ${where} GROUP BY p.bus_id ORDER BY n DESC`, ...args);
+  const points = all(`SELECT p.lat, p.lng FROM play_logs p ${where} ${where ? 'AND' : 'WHERE'} p.lat IS NOT NULL ORDER BY p.id DESC LIMIT 3000`, ...args);
+  let nearShop = null;
+  if (req.query.advertiser_id) {
+    const adv = one('SELECT lat, lng FROM advertisers WHERE id = ?', req.query.advertiser_id);
+    if (adv?.lat && adv?.lng) {
+      const radius = Number(req.query.radius_m || 500);
+      const pts = all(`SELECT p.lat, p.lng FROM play_logs p ${where} ${where ? 'AND' : 'WHERE'} p.lat IS NOT NULL`, ...args);
+      nearShop = { radius_m: radius, plays: pts.filter((p) => haversineM(adv.lat, adv.lng, p.lat, p.lng) <= radius).length };
+    }
+  }
+  return { total: total.n, seconds: Math.round(total.secs), by_day: byDay, by_bus: byBus, points, near_shop: nearShop };
+});
+
+app.get('/api/admin/reports/plays.csv', { preHandler: [requireUser] }, async (req, reply) => {
+  const { where, args } = playsQuery(req.query);
+  const rows = all(
+    `SELECT p.played_at, b.reg_no, a.name advertiser, c.title creative, p.tier, p.duration_s, p.lat, p.lng
+     FROM play_logs p LEFT JOIN buses b ON b.id = p.bus_id LEFT JOIN advertisers a ON a.id = p.advertiser_id
+     LEFT JOIN creatives c ON c.id = p.creative_id ${where} ORDER BY p.played_at`, ...args);
+  const esc = (v) => (v === null || v === undefined ? '' : /[",\n]/.test(String(v)) ? `"${String(v).replace(/"/g, '""')}"` : String(v));
+  const lines = ['played_at_utc,bus,advertiser,creative,tier,seconds,lat,lng',
+    ...rows.map((r) => [r.played_at, r.reg_no, r.advertiser, r.creative, r.tier, r.duration_s, r.lat, r.lng].map(esc).join(','))];
+  reply.header('Content-Type', 'text/csv; charset=utf-8').header('Content-Disposition', 'attachment; filename="routecast-plays.csv"');
+  return lines.join('\n');
+});
+
+app.get('/api/admin/positions', { preHandler: [requireUser] }, async (req) => {
+  const sid = Number(req.query.screen_id);
+  const since = req.query.since || new Date(Date.now() - 6 * 3600 * 1000).toISOString();
+  return all('SELECT ts, lat, lng, speed FROM positions WHERE screen_id = ? AND ts >= ? ORDER BY ts LIMIT 5000', sid, since);
+});
+
+// ---------- player API ----------
+function playerConfig(screen) {
+  const today = todayIST();
+  const s = getSettings(db);
+  const bus = screen.bus_id ? one('SELECT * FROM buses WHERE id = ?', screen.bus_id) : null;
+  const route = bus?.route_id ? one('SELECT * FROM routes WHERE id = ?', bus.route_id) : null;
+  const stops = route ? decorate('stops', all('SELECT * FROM stops WHERE route_id = ? ORDER BY seq', route.id)) : [];
+  const bookings = bus
+    ? all(
+        `SELECT bk.*, c.file, c.mime, c.duration_s, c.title, a.name AS advertiser_name
+         FROM bookings bk
+         JOIN advertisers a ON a.id = bk.advertiser_id
+         LEFT JOIN creatives c ON c.id = bk.creative_id
+         WHERE bk.status = 'active' AND bk.start_date <= ? AND bk.end_date >= ?
+           AND (bk.bus_id = ? OR (bk.bus_id IS NULL AND bk.route_id = ?) OR (bk.bus_id IS NULL AND bk.route_id IS NULL))
+         ORDER BY bk.id`,
+        today, today, bus.id, bus.route_id ?? -1,
+      )
+    : [];
+  const items = bookings
+    .filter((b) => b.tier !== 'sponsor' && b.file)
+    .map((b) => ({
+      booking_id: b.id, advertiser_id: b.advertiser_id, advertiser: b.advertiser_name, tier: b.tier,
+      creative: { id: b.creative_id, title: b.title, url: mediaUrl(b.file), mime: b.mime, duration_s: b.duration_s },
+    }));
+  const sponsors = bookings
+    .filter((b) => b.tier === 'sponsor')
+    .map((b) => ({ booking_id: b.id, advertiser_id: b.advertiser_id, stop_id: b.stop_id, line: b.sponsor_line }));
+  const house = all('SELECT * FROM creatives WHERE is_house = 1 AND active = 1 ORDER BY id').map((c) => ({
+    creative: { id: c.id, title: c.title, url: mediaUrl(c.file), mime: c.mime, duration_s: c.duration_s },
+  }));
+  const payload = {
+    screen: { id: screen.id, label: screen.label },
+    bus: bus ? { id: bus.id, reg_no: bus.reg_no, name: bus.name } : null,
+    route: route ? { id: route.id, code: route.code, name: route.name } : null,
+    stops: stops.map((x) => ({ id: x.id, seq: x.seq, name_en: x.name_en, name_ml: x.name_ml, lat: x.lat, lng: x.lng, radius_m: x.radius_m, audio_url: x.audio_url })),
+    items, sponsors, house,
+    settings: {
+      arrive_radius_m: Number(s.arrive_radius_m), arrive_seconds: Number(s.arrive_seconds),
+      default_image_seconds: Number(s.default_image_seconds),
+      house_strip_text: s.house_strip_text, house_strip_contact: s.house_strip_contact,
+    },
+  };
+  payload.version = crypto.createHash('sha1').update(JSON.stringify(payload)).digest('hex').slice(0, 12);
+  payload.server_time = new Date().toISOString();
+  return payload;
+}
+
+app.get('/api/player/config', { preHandler: [requireScreen] }, async (req) => playerConfig(req.screen));
+
+app.post('/api/player/report', { preHandler: [requireScreen], bodyLimit: 10 * 1024 * 1024 }, async (req) => {
+  const { plays = [], positions = [], status = null } = req.body || {};
+  const scr = req.screen;
+  const insPlay = db.prepare(
+    `INSERT OR IGNORE INTO play_logs (screen_id, bus_id, booking_id, creative_id, advertiser_id, tier, played_at, duration_s, lat, lng, client_id)
+     VALUES (?,?,?,?,?,?,?,?,?,?,?)`);
+  const insPos = db.prepare('INSERT INTO positions (screen_id, ts, lat, lng, speed) VALUES (?,?,?,?,?)');
+  let accepted = 0;
+  db.exec('BEGIN');
+  try {
+    for (const p of plays.slice(0, 5000)) {
+      if (!p || !p.played_at) continue;
+      const r = insPlay.run(scr.id, scr.bus_id, p.booking_id ?? null, p.creative_id ?? null, p.advertiser_id ?? null,
+        p.tier ?? null, String(p.played_at), Number(p.duration_s) || null, numOrNull(p.lat), numOrNull(p.lng), p.client_id ? String(p.client_id) : null);
+      accepted += Number(r.changes);
+    }
+    for (const q of positions.slice(0, 5000)) {
+      if (numOrNull(q?.lat) === null || numOrNull(q?.lng) === null) continue;
+      insPos.run(scr.id, String(q.ts || new Date().toISOString()), Number(q.lat), Number(q.lng), numOrNull(q.speed));
+    }
+    const last = positions.length ? positions[positions.length - 1] : null;
+    run(
+      `UPDATE screens SET last_seen = datetime('now'), app_version = COALESCE(?, app_version), status_json = COALESCE(?, status_json),
+         last_lat = COALESCE(?, last_lat), last_lng = COALESCE(?, last_lng), last_speed = COALESCE(?, last_speed) WHERE id = ?`,
+      status?.app_version ?? null, status ? JSON.stringify(status) : null,
+      numOrNull(last?.lat), numOrNull(last?.lng), numOrNull(last?.speed), scr.id,
+    );
+    db.exec('COMMIT');
+  } catch (e) { db.exec('ROLLBACK'); throw e; }
+  return { ok: true, accepted, version: playerConfig(scr).version };
+});
+
+// ---------- GPS tracker feed (Trackntraces / GPSWOX API) ----------
+// Set TNT_API_URL (…/api/get_devices) and TNT_API_HASH in the env file. The server asks Trackntraces for the
+// latest position of every tracker on that account, and screens read their bus's position from here.
+const TNT_URL = (env.TNT_API_URL || '').trim();
+const TNT_HASH = (env.TNT_API_HASH || '').trim();
+const TNT_EVERY = Math.max(2, Number(env.TNT_POLL_SECONDS || 3)) * 1000;
+const tracker = { configured: Boolean(TNT_URL && TNT_HASH), latest: new Map(), lastOk: null, lastError: null, stored: new Map() };
+
+function trackerDevices(json) {
+  const out = [], seen = new Set();
+  const walk = (o, depth) => {
+    if (!o || typeof o !== 'object' || depth > 6) return;
+    if (Array.isArray(o)) { for (const x of o) walk(x, depth + 1); return; }
+    const imei = o.device_data?.imei ?? o.imei ?? o.uniqueId;
+    const lat = Number(o.lat ?? o.latitude), lng = Number(o.lng ?? o.lon ?? o.longitude);
+    if (imei && Number.isFinite(lat) && Number.isFinite(lng) && (lat !== 0 || lng !== 0) && !seen.has(String(imei))) {
+      seen.add(String(imei));
+      let ts = Number(o.timestamp) > 0 ? Number(o.timestamp) * (Number(o.timestamp) < 1e11 ? 1000 : 1) : Date.parse(o.time || o.device_time || '');
+      if (!Number.isFinite(ts)) ts = Date.now();
+      out.push({ imei: String(imei), name: String(o.name ?? o.title ?? imei), lat, lng, speed_kmh: numOrNull(o.speed), ts });
+      return;
+    }
+    for (const v of Object.values(o)) if (v && typeof v === 'object') walk(v, depth + 1);
+  };
+  walk(json, 0);
+  return out;
+}
+
+async function pollTracker() {
+  try {
+    const url = new URL(TNT_URL);
+    url.searchParams.set('user_api_hash', TNT_HASH);
+    if (!url.searchParams.has('lang')) url.searchParams.set('lang', 'en');
+    const res = await fetch(url, { signal: AbortSignal.timeout(8000), headers: { Accept: 'application/json' } });
+    if (!res.ok) throw new Error(`Trackntraces answered ${res.status}`);
+    const devices = trackerDevices(await res.json());
+    const linked = new Set(all("SELECT tracker_imei FROM buses WHERE tracker_imei IS NOT NULL AND tracker_imei <> ''").map((r) => String(r.tracker_imei)));
+    for (const d of devices) {
+      tracker.latest.set(d.imei, d);
+      if (linked.has(d.imei) && tracker.stored.get(d.imei) !== d.ts) {
+        tracker.stored.set(d.imei, d.ts);
+        run('INSERT INTO tracker_positions (imei, ts, lat, lng, speed_kmh) VALUES (?,?,?,?,?)', d.imei, new Date(d.ts).toISOString(), d.lat, d.lng, d.speed_kmh);
+      }
+    }
+    tracker.lastOk = Date.now(); tracker.lastError = null;
+  } catch (e) {
+    tracker.lastError = e.name === 'TimeoutError' ? 'Trackntraces did not answer in time' : e.message;
+  }
+}
+if (tracker.configured && process.argv[2] !== 'create-admin') {
+  const loop = async () => { await pollTracker(); setTimeout(loop, TNT_EVERY).unref(); };
+  loop();
+  setInterval(() => {
+    try { run('DELETE FROM tracker_positions WHERE ts < ?', new Date(Date.now() - 60 * 86400 * 1000).toISOString()); } catch {}
+  }, 6 * 3600 * 1000).unref();
+}
+
+// Screen asks: where is my bus? Answers with the tracker's latest position, or 204 when there is none.
+app.get('/api/player/position', { preHandler: [requireScreen] }, async (req, reply) => {
+  const bus = req.screen.bus_id ? one('SELECT tracker_imei FROM buses WHERE id = ?', req.screen.bus_id) : null;
+  const d = bus?.tracker_imei ? tracker.latest.get(String(bus.tracker_imei)) : null;
+  if (!d) return reply.code(204).send();
+  return { lat: d.lat, lng: d.lng, speed: d.speed_kmh === null ? null : d.speed_kmh / 3.6, ts: d.ts, age_s: Math.max(0, Math.round((Date.now() - d.ts) / 1000)) };
+});
+
+app.get('/api/admin/tracker/devices', { preHandler: [requireUser] }, async () => ({
+  configured: tracker.configured,
+  last_ok_s: tracker.lastOk ? Math.round((Date.now() - tracker.lastOk) / 1000) : null,
+  error: tracker.lastError,
+  devices: [...tracker.latest.values()].map((d) => ({ ...d, age_s: Math.max(0, Math.round((Date.now() - d.ts) / 1000)) }))
+    .sort((a, b) => a.name.localeCompare(b.name)),
+}));
+
+function trackerPoints(q) {
+  const imei = String(q.imei || '');
+  if (!imei) throw httpError(400, 'Choose a tracker');
+  const to = q.to ? new Date(q.to) : new Date();
+  const from = q.from ? new Date(q.from) : new Date(to.getTime() - 3 * 3600 * 1000);
+  if (Number.isNaN(from.getTime()) || Number.isNaN(to.getTime())) throw httpError(400, 'Bad date');
+  return all('SELECT ts, lat, lng, speed_kmh FROM tracker_positions WHERE imei = ? AND ts >= ? AND ts <= ? ORDER BY ts LIMIT 20000',
+    imei, from.toISOString(), to.toISOString());
+}
+const metres = (a, b) => {
+  const R = 6371000, r = Math.PI / 180, dLat = (b.lat - a.lat) * r, dLng = (b.lng - a.lng) * r;
+  const h = Math.sin(dLat / 2) ** 2 + Math.cos(a.lat * r) * Math.cos(b.lat * r) * Math.sin(dLng / 2) ** 2;
+  return 2 * R * Math.asin(Math.sqrt(h));
+};
+
+app.get('/api/admin/tracker/track', { preHandler: [requireUser] }, async (req) => trackerPoints(req.query));
+
+// Places where the bus stood still on that trip: the candidates for stops.
+app.get('/api/admin/tracker/halts', { preHandler: [requireUser] }, async (req) => {
+  const pts = trackerPoints(req.query);
+  const minS = Math.max(5, Number(req.query.min_seconds || 15));
+  const halts = [];
+  let cur = null;
+  const close = () => {
+    if (cur && (cur.end - cur.start) / 1000 >= minS) {
+      halts.push({ lat: +(cur.lat / cur.n).toFixed(6), lng: +(cur.lng / cur.n).toFixed(6),
+        start: new Date(cur.start).toISOString(), end: new Date(cur.end).toISOString(), seconds: Math.round((cur.end - cur.start) / 1000) });
+    }
+    cur = null;
+  };
+  for (const p of pts) {
+    const t = Date.parse(p.ts);
+    const still = p.speed_kmh !== null ? p.speed_kmh <= 3 : (cur ? metres({ lat: cur.lat / cur.n, lng: cur.lng / cur.n }, p) < 25 : true);
+    if (still && cur && metres({ lat: cur.lat / cur.n, lng: cur.lng / cur.n }, p) < 40 && t - cur.end < 120000) {
+      cur.lat += p.lat; cur.lng += p.lng; cur.n += 1; cur.end = t;
+    } else {
+      close();
+      if (still) cur = { lat: p.lat, lng: p.lng, n: 1, start: t, end: t };
+    }
+  }
+  close();
+  return { points: pts.length, halts };
+});
+
+function numOrNull(v) { const n = Number(v); return v === null || v === undefined || v === '' || Number.isNaN(n) ? null : n; }
+
+// ---------- public enquiry form ----------
+app.post('/api/enquiries', { config: { rateLimit: { max: 5, timeWindow: '1 minute' } } }, async (req, reply) => {
+  const b = req.body || {};
+  if (b.website) return { ok: true }; // honeypot: bots fill hidden fields
+  const name = String(b.name || '').trim().slice(0, 120);
+  const phone = String(b.phone || '').trim().slice(0, 30);
+  const email = String(b.email || '').trim().slice(0, 160);
+  if (!name || (!phone && !email)) throw httpError(400, 'Please give your name and a phone number or email');
+  const kind = ['advertiser', 'bus_owner', 'other'].includes(b.kind) ? b.kind : 'other';
+  const res = run('INSERT INTO enquiries (kind, name, phone, email, company, message) VALUES (?,?,?,?,?,?)',
+    kind, name, phone || null, email || null, String(b.company || '').slice(0, 160) || null, String(b.message || '').slice(0, 3000) || null);
+  if (mailer) {
+    mailer.sendMail({
+      from: `Routecast website <${env.SMTP_USER}>`,
+      to: NOTIFY_EMAIL,
+      replyTo: email || undefined,
+      subject: `New ${kind.replace('_', ' ')} enquiry: ${name}`,
+      text: `Name: ${name}\nPhone: ${phone}\nEmail: ${email}\nCompany: ${b.company || ''}\nType: ${kind}\n\n${b.message || ''}\n\nOpen the dashboard to follow up.`,
+    }).catch((e) => req.log.warn({ err: e }, 'enquiry email failed'));
+  }
+  reply.code(201);
+  return { ok: true, id: Number(res.lastInsertRowid) };
+});
+
+app.get('/api/health', async () => ({ ok: true, time: new Date().toISOString() }));
+
+// ---------- static hosting ----------
+await app.register(fastifyStatic, { root: MEDIA_DIR, prefix: '/media/', decorateReply: false, maxAge: '30d', immutable: true });
+if (fs.existsSync(PLAYER_DIR)) {
+  await app.register(fastifyStatic, { root: PLAYER_DIR, prefix: '/player/', decorateReply: false, maxAge: 0 });
+}
+if (WEBSITE_DIR && fs.existsSync(WEBSITE_DIR)) {
+  await app.register(fastifyStatic, { root: WEBSITE_DIR, prefix: '/site/', decorateReply: false });
+}
+if (fs.existsSync(DASHBOARD_DIR)) {
+  await app.register(fastifyStatic, { root: DASHBOARD_DIR, prefix: '/', decorateReply: true });
+  app.setNotFoundHandler((req, reply) => {
+    if (req.raw.url.startsWith('/api/') || req.raw.url.startsWith('/media/')) return reply.code(404).send({ error: 'Not found' });
+    return reply.sendFile('index.html');
+  });
+}
+
+// ---------- housekeeping: keep 60 days of positions ----------
+setInterval(() => {
+  try { run("DELETE FROM positions WHERE ts < ?", new Date(Date.now() - 60 * 86400 * 1000).toISOString()); } catch {}
+}, 6 * 3600 * 1000).unref();
+
+// ---------- CLI: create the first admin ----------
+if (process.argv[2] === 'create-admin') {
+  const [, , , email, name, password] = process.argv;
+  if (!email || !name || !password) { console.error('Usage: create-admin <email> <name> <password>'); process.exit(1); }
+  if (one('SELECT id FROM users WHERE email = ?', email)) {
+    run('UPDATE users SET password_hash = ?, role = ? WHERE email = ?', bcrypt.hashSync(password, 10), 'admin', email);
+    console.log(`Updated admin ${email}`);
+  } else {
+    run('INSERT INTO users (email, name, role, password_hash) VALUES (?,?,?,?)', email, name, 'admin', bcrypt.hashSync(password, 10));
+    console.log(`Created admin ${email}`);
+  }
+  process.exit(0);
+}
+
+await app.listen({ port: PORT, host: HOST });

@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>Routecast Player</title>
+<link rel="stylesheet" href="player.css">
+</head>
+<body>
+<div id="stage">
+
+  <!-- top bar (cruising + arriving) -->
+  <div id="top">
+    <img src="logo-navy.png" alt="routecast" id="top-logo">
+    <div id="top-route" class="mono"></div>
+    <div id="top-clock" class="mono">--:--</div>
+  </div>
+
+  <!-- CRUISING: ad panel + next-stop panel -->
+  <div id="cruise">
+    <div id="panel-ad"><div class="ad-slot" id="panel-slot"></div></div>
+    <div id="side">
+      <div class="ns mono"><i></i>NEXT STOP</div>
+      <div id="ns-name">—</div>
+      <div id="ns-ml" class="ml"></div>
+      <div id="ns-eta"><b id="ns-min">–</b> <span id="ns-unit">min away</span></div>
+      <div id="ns-sponsor" class="mono"></div>
+      <div id="upcoming"></div>
+    </div>
+  </div>
+
+  <!-- FULL-SCREEN premium ad -->
+  <div id="full"><div class="ad-slot" id="full-slot"></div>
+    <div id="fullbar"><img src="mark-lime.png" alt=""><span class="ns mono">NEXT STOP</span><b id="fb-name">—</b><span id="fb-ml" class="ml"></span><span id="fb-min" class="mono"></span></div>
+  </div>
+
+  <!-- ARRIVING NOW -->
+  <div id="arrive">
+    <div class="k mono">ARRIVING NOW</div>
+    <div id="ar-name">—</div>
+    <div id="ar-ml" class="ml"></div>
+    <div id="ar-sponsor"></div>
+  </div>
+
+  <!-- bottom strip -->
+  <div id="strip" class="mono"><span id="strip-l">Advertise on this route</span><span id="strip-r">routecast.in</span></div>
+
+  <!-- setup / status overlay -->
+  <div id="setup">
+    <img src="logo-navy.png" alt="routecast">
+    <div id="setup-msg">Enter this screen's key from the Routecast dashboard.</div>
+    <form id="setup-form"><input id="setup-key" placeholder="rc_…" autocomplete="off" spellcheck="false"><button>Start</button></form>
+  </div>
+
+  <div id="diag" class="mono"></div>
+</div>
+<script src="player.js"></script>
+</body>
+</html>

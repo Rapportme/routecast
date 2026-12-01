@@ -1,0 +1,43 @@
+name: Android app
+on:
+  push:
+    branches: [main]
+    paths: ['android/**', '.github/workflows/android.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: '17' }
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: '8.7' }
+      - name: Release key (optional)
+        env:
+          RC_KEYSTORE_B64: ${{ secrets.RC_KEYSTORE_B64 }}
+        run: |
+          if [ -n "$RC_KEYSTORE_B64" ]; then
+            echo "$RC_KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/release.jks"
+            echo "RC_KEYSTORE_FILE=$RUNNER_TEMP/release.jks" >> "$GITHUB_ENV"
+          fi
+      - name: Build
+        env:
+          RC_VERSION_CODE: ${{ github.run_number }}
+          RC_KEYSTORE_PASSWORD: ${{ secrets.RC_KEYSTORE_PASSWORD }}
+          RC_KEY_ALIAS: ${{ secrets.RC_KEY_ALIAS }}
+          RC_KEY_PASSWORD: ${{ secrets.RC_KEY_PASSWORD }}
+        run: gradle -p android --no-daemon assembleRelease
+      - name: Name the file
+        run: cp android/app/build/outputs/apk/release/*.apk routecast-player.apk
+      - uses: actions/upload-artifact@v4
+        with: { name: routecast-player, path: routecast-player.apk }
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: app-${{ github.run_number }}
+          name: Routecast player ${{ github.run_number }}
+          files: routecast-player.apk
