@@ -1,3 +1,4 @@
+# Builds the Android TV player app and attaches it to a release.
 name: Android app
 on:
   push:
