@@ -16,6 +16,8 @@ android {
         versionCode = (System.getenv("RC_VERSION_CODE") ?: "1").toInt()
         versionName = "1.1." + (System.getenv("RC_VERSION_CODE") ?: "0")
         buildConfigField("String", "PLAYER_URL", "\"https://app.routecast.in/player/\"")
+        // 32-bit ARM runs on both 32-bit and 64-bit TVs and keeps the app to one engine copy.
+        ndk { abiFilters += listOf("armeabi-v7a") }
     }
 
     signingConfigs {
@@ -43,4 +45,9 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
     kotlinOptions { jvmTarget = "17" }
+}
+
+dependencies {
+    // The app's own web engine, used on TVs whose built-in web engine cannot run pages.
+    implementation("org.mozilla.geckoview:geckoview:128.+")
 }

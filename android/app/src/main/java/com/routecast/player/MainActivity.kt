@@ -29,6 +29,11 @@ import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.FrameLayout
 import android.widget.TextView
+import org.mozilla.geckoview.GeckoResult
+import org.mozilla.geckoview.GeckoRuntime
+import org.mozilla.geckoview.GeckoSession
+import org.mozilla.geckoview.GeckoView
+import org.mozilla.geckoview.WebRequestError
 
 /**
  * Full-screen kiosk that runs the Routecast web player.
@@ -41,6 +46,8 @@ class MainActivity : Activity() {
     private lateinit var announcer: Announcer
     private lateinit var status: TextView
     private lateinit var net: NativeNet
+    private lateinit var root: FrameLayout
+    private var gecko: GeckoSession? = null
     private val lines = ArrayList<String>()
     private var failed = false
     private var finished = false
@@ -68,7 +75,7 @@ class MainActivity : Activity() {
             setPadding(48, 36, 48, 36)
             setLineSpacing(8f, 1f)
         }
-        val root = FrameLayout(this)
+        root = FrameLayout(this)
         root.addView(web, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
         root.addView(status, FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.TOP or Gravity.START))
         setContentView(root)
@@ -159,7 +166,7 @@ class MainActivity : Activity() {
         announcer = Announcer(this)
         // First a tiny built-in page, to learn whether this TV's web engine can draw anything at all.
         web.loadDataWithBaseURL(null, "<html><body style='background:#0B1530'><script>RoutecastNative.hello()</script></body></html>", "text/html", "utf-8", null)
-        main.postDelayed({ if (phase == "test") { say("Web engine test page: NO ANSWER after 8 s (it cannot run pages)."); openPlayer() } }, 8_000)
+        main.postDelayed({ if (phase == "test") { say("The TV's web engine cannot run pages (no answer in 8 s)."); startOwnEngine() } }, 8_000)
         web.requestFocus()
         askToOpenOnPowerUp()
     }
@@ -178,6 +185,64 @@ class MainActivity : Activity() {
         startedAt = System.currentTimeMillis()
         web.loadUrl(BuildConfig.PLAYER_URL)
         main.postDelayed(watchdog, 20_000)
+    }
+
+    /** This TV's web engine is broken: run the player in the engine packed inside the app (GeckoView). */
+    private fun startOwnEngine() {
+        if (phase == "own") return
+        phase = "own"
+        say("Starting the app's own web engine. The first start can take up to a minute.")
+        try {
+            val runtime = ownRuntime ?: GeckoRuntime.create(applicationContext).also { ownRuntime = it }
+            val session = GeckoSession()
+            session.progressDelegate = object : GeckoSession.ProgressDelegate {
+                override fun onPageStop(session: GeckoSession, success: Boolean) {
+                    if (success) {
+                        finished = true
+                        failed = false
+                        say("Page loaded in ${(System.currentTimeMillis() - startedAt) / 1000} s.")
+                        main.postDelayed({ if (!failed) status.visibility = View.GONE }, 6_000)
+                    }
+                }
+            }
+            session.navigationDelegate = object : GeckoSession.NavigationDelegate {
+                override fun onLoadError(session: GeckoSession, uri: String?, error: WebRequestError): GeckoResult<String>? {
+                    failed = true
+                    say("Could not open the player (error ${error.category}/${error.code}). Trying again in 15 s.")
+                    main.postDelayed({ if (!isFinishing) { startedAt = System.currentTimeMillis(); session.loadUri(BuildConfig.PLAYER_URL) } }, 15_000)
+                    return null
+                }
+            }
+            // Let ads with sound start by themselves.
+            session.permissionDelegate = object : GeckoSession.PermissionDelegate {
+                override fun onContentPermissionRequest(session: GeckoSession, perm: GeckoSession.PermissionDelegate.ContentPermission): GeckoResult<Int>? =
+                    GeckoResult.fromValue(GeckoSession.PermissionDelegate.ContentPermission.VALUE_ALLOW)
+            }
+            session.open(runtime)
+            val view = GeckoView(this)
+            view.setSession(session)
+            web.stopLoading()
+            root.removeView(web)
+            root.addView(view, 0, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
+            view.requestFocus()
+            gecko = session
+            startedAt = System.currentTimeMillis()
+            say("Opening ${BuildConfig.PLAYER_URL}")
+            session.loadUri(BuildConfig.PLAYER_URL)
+            main.postDelayed(ownWatchdog, 30_000)
+        } catch (e: Throwable) {
+            say("The app's own web engine did not start: ${e.javaClass.simpleName}: ${e.message}")
+        }
+    }
+
+    private val ownWatchdog = object : Runnable {
+        var rounds = 0
+        override fun run() {
+            if (finished || isFinishing) return
+            rounds += 1
+            say("Still opening after ${rounds * 30} s.")
+            if (rounds < 6) main.postDelayed(this, 30_000)
+        }
     }
 
     /** Plan B: build the whole page ourselves and give it to the web engine as text, with nothing left for it to fetch. */
@@ -283,15 +348,21 @@ class MainActivity : Activity() {
     // Kiosk: the remote's Back button does nothing. Menu reloads the player.
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
         if (keyCode == KeyEvent.KEYCODE_BACK) return true
-        if (keyCode == KeyEvent.KEYCODE_MENU) { web.reload(); return true }
+        if (keyCode == KeyEvent.KEYCODE_MENU) { gecko?.reload() ?: web.reload(); return true }
         return super.onKeyDown(keyCode, event)
     }
 
     override fun onDestroy() {
         main.removeCallbacksAndMessages(null)
         announcer.shutdown()
+        try { gecko?.close() } catch (_: Exception) {}
         web.destroy()
         super.onDestroy()
+    }
+
+    companion object {
+        /** One per app process: GeckoView allows a single runtime. */
+        private var ownRuntime: GeckoRuntime? = null
     }
 
     /** Called from the web player as window.RoutecastNative. */
