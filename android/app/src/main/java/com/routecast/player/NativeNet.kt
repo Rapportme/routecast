@@ -18,13 +18,20 @@ import java.security.MessageDigest
 class NativeNet(context: Context, private val origin: String) {
     private val dir = File(context.filesDir, "rcweb").apply { mkdirs() }
 
-    /** A snippet put into the player page so its POST requests also go through Android's networking. */
-    private val postShim = "<script>(function(){var f=window.fetch;window.fetch=function(u,o){o=o||{};" +
-        "if(String(o.method||'GET').toUpperCase()==='POST'&&window.RoutecastNative&&RoutecastNative.post){" +
-        "return new Promise(function(res,rej){try{var r=JSON.parse(RoutecastNative.post(String(new URL(u,location.href))," +
-        "String(o.body||''),JSON.stringify(o.headers||{})));if(!r.status){rej(new TypeError('Failed to fetch'));return;}" +
-        "res(new Response(r.body,{status:r.status,headers:{'Content-Type':'application/json'}}));}catch(e){rej(e);}});}" +
-        "return f.apply(this,arguments);};})();</script>"
+    /**
+     * A snippet put into the player page so its POST requests go through Android's networking.
+     * With all = true its GET requests to the API do too (for TVs whose web engine cannot fetch anything itself).
+     */
+    private fun shim(all: Boolean): String = """<script>window.__rcAll=""" + (if (all) "true" else "false") + """;(function(){
+var f=window.fetch;
+function done(res,r){var empty=(r.status===204||r.status===304);res(new Response(empty?null:r.body,{status:r.status,headers:{'Content-Type':'application/json'}}));}
+window.fetch=function(u,o){o=o||{};var m=String(o.method||'GET').toUpperCase();var N=window.RoutecastNative;
+var abs=String(new URL(u,location.href));
+if(N&&m==='POST'&&N.post){return new Promise(function(res,rej){try{var r=JSON.parse(N.post(abs,String(o.body||''),JSON.stringify(o.headers||{})));
+if(!r.status){rej(new TypeError('Failed to fetch'));return;}done(res,r);}catch(e){rej(e);}});}
+if(N&&window.__rcAll&&m==='GET'&&N.get&&abs.indexOf('/api/')>=0){return new Promise(function(res,rej){try{var r=JSON.parse(N.get(abs,JSON.stringify(o.headers||{})));
+if(!r.status){rej(new TypeError('Failed to fetch'));return;}done(res,r);}catch(e){rej(e);}});}
+return f.apply(this,arguments);};})();</script>"""
 
     private fun key(url: String): String =
         MessageDigest.getInstance("SHA-1").digest(url.toByteArray()).joinToString("") { "%02x".format(it) }
@@ -80,13 +87,13 @@ class NativeNet(context: Context, private val origin: String) {
             if (status == 200) {
                 try { body.writeBytes(bytes); type.writeText(mime) } catch (_: Exception) {}
             }
-            if (isMainPage && mime == "text/html") bytes = withShim(bytes)
+            if (isMainPage && mime == "text/html") bytes = withShim(String(bytes, Charsets.UTF_8), false).toByteArray(Charsets.UTF_8)
             return WebResourceResponse(mime, "utf-8", status, "OK", headers, ByteArrayInputStream(bytes))
         } catch (e: Exception) {
             if (keep && body.exists()) {
                 var bytes = body.readBytes()
                 val mime = try { type.readText() } catch (_: Exception) { guessType(path) }
-                if (isMainPage && mime == "text/html") bytes = withShim(bytes)
+                if (isMainPage && mime == "text/html") bytes = withShim(String(bytes, Charsets.UTF_8), false).toByteArray(Charsets.UTF_8)
                 return WebResourceResponse(mime, "utf-8", 200, "OK", hashMapOf("Access-Control-Allow-Origin" to "*"), ByteArrayInputStream(bytes))
             }
             lastError = "${e.javaClass.simpleName}: ${e.message}"
@@ -96,11 +103,56 @@ class NativeNet(context: Context, private val origin: String) {
 
     @Volatile var lastError: String? = null
 
-    private fun withShim(html: ByteArray): ByteArray {
-        val s = String(html, Charsets.UTF_8)
+    private fun withShim(s: String, all: Boolean): String {
         val i = s.indexOf("<head>", ignoreCase = true)
-        val out = if (i >= 0) s.substring(0, i + 6) + postShim + s.substring(i + 6) else postShim + s
-        return out.toByteArray(Charsets.UTF_8)
+        return if (i >= 0) s.substring(0, i + 6) + shim(all) + s.substring(i + 6) else shim(all) + s
+    }
+
+    private fun text(url: String): String {
+        val c = URL(url).openConnection() as HttpURLConnection
+        c.connectTimeout = 15_000
+        c.readTimeout = 30_000
+        if (c.responseCode != 200) throw java.io.IOException("HTTP ${c.responseCode} for $url")
+        return c.inputStream.use { String(it.readBytes(), Charsets.UTF_8) }
+    }
+
+    /**
+     * The whole player page as one piece of text: its style sheet and script are put inside it,
+     * so the web engine has nothing to fetch to show it. Kept on the TV for starts without signal.
+     */
+    fun wholePage(pageUrl: String): String {
+        val saved = File(dir, "whole-page.html")
+        return try {
+            var html = text(pageUrl)
+            val css = text(pageUrl + "player.css")
+            val js = text(pageUrl + "player.js")
+            html = html.replace(Regex("""<link[^>]*href="player\.css"[^>]*>"""), Regex.escapeReplacement("<style>$css</style>"))
+            html = html.replace(Regex("""<script[^>]*src="player\.js"[^>]*>\s*</script>"""), Regex.escapeReplacement("<script>" + js.replace("</script", "<\\/script") + "</script>"))
+            html = withShim(html, true)
+            try { saved.writeText(html) } catch (_: Exception) {}
+            html
+        } catch (e: Exception) {
+            if (saved.exists()) saved.readText() else throw e
+        }
+    }
+
+    /** GET for the player page when the web engine cannot fetch. Returns {"status":200,"body":"…"}. */
+    fun getText(url: String, headersJson: String): String {
+        val out = JSONObject()
+        if (!url.startsWith(origin)) return out.put("status", 0).put("body", "").toString()
+        try {
+            val c = URL(url).openConnection() as HttpURLConnection
+            c.connectTimeout = 10_000
+            c.readTimeout = 15_000
+            val h = JSONObject(headersJson.ifEmpty { "{}" })
+            for (k in h.keys()) c.setRequestProperty(k, h.optString(k))
+            val code = c.responseCode
+            val t = (if (code >= 400) c.errorStream else c.inputStream)?.use { String(it.readBytes(), Charsets.UTF_8) } ?: ""
+            out.put("status", code).put("body", t)
+        } catch (e: Exception) {
+            out.put("status", 0).put("body", "")
+        }
+        return out.toString()
     }
 
     /** POST for the player page. Returns {"status":200,"body":"…"}; status 0 means it could not connect. */

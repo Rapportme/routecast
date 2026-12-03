@@ -45,6 +45,10 @@ class MainActivity : Activity() {
     private var failed = false
     private var finished = false
     private var progress = 0
+    private var phase = "test"      // "test": checking the web engine draws at all; "player": opening the player
+    private var engineOk = false
+    private var asked = 0
+    private var handedOver = false
     private var startedAt = 0L
     private val main = Handler(Looper.getMainLooper())
 
@@ -73,15 +77,13 @@ class MainActivity : Activity() {
         say("Web engine: " + webEngine())
         say("Internet: " + if (online()) "connected" else "NOT CONNECTED. Connect the TV to Wi-Fi.")
         say("TV clock: " + java.text.SimpleDateFormat("d MMM yyyy HH:mm", java.util.Locale.US).format(java.util.Date()) + "  (must be right)")
-        say("Opening ${BuildConfig.PLAYER_URL}")
-        startedAt = System.currentTimeMillis()
         directCheck()
-        main.postDelayed(watchdog, 20_000)
 
         with(web.settings) {
             javaScriptEnabled = true
             domStorageEnabled = true
             mediaPlaybackRequiresUserGesture = false
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) safeBrowsingEnabled = false
             cacheMode = WebSettings.LOAD_DEFAULT
             loadWithOverviewMode = true
             useWideViewPort = true
@@ -109,6 +111,9 @@ class MainActivity : Activity() {
         web.webViewClient = object : WebViewClient() {
             // Fetch the player's files with Android's networking (this TV's web engine never gets an answer by itself).
             override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest): android.webkit.WebResourceResponse? {
+                if (phase != "player") return null
+                asked += 1
+                if (asked == 1) main.post { say("The web engine asked for its first file. Handing files over.") }
                 val r = net.get(request, request.isForMainFrame)
                 if (request.isForMainFrame && r != null && r.statusCode == 504) {
                     main.post { fail("Could not reach the server: ${net.lastError}. Trying again in 15 s.") }
@@ -123,7 +128,7 @@ class MainActivity : Activity() {
             }
 
             override fun onPageFinished(view: WebView?, url: String?) {
-                if (failed) return
+                if (failed || phase != "player") return
                 finished = true
                 say("Page loaded in ${(System.currentTimeMillis() - startedAt) / 1000} s.")
                 main.postDelayed({ if (!failed) status.visibility = View.GONE }, 6_000)
@@ -131,7 +136,7 @@ class MainActivity : Activity() {
 
             override fun onReceivedError(view: WebView?, request: WebResourceRequest?, error: WebResourceError?) {
                 // Main page failed (no signal and nothing cached yet): try again shortly.
-                if (request?.isForMainFrame == true) fail("Could not open the player: ${error?.description} (${error?.errorCode}). Trying again in 15 s.")
+                if (request?.isForMainFrame == true && phase == "player") fail("Could not open the player: ${error?.description} (${error?.errorCode}). Trying again in 15 s.")
             }
 
             @SuppressLint("WebViewClientOnReceivedSslError")
@@ -152,7 +157,9 @@ class MainActivity : Activity() {
         }
 
         announcer = Announcer(this)
-        if (savedInstanceState == null) web.loadUrl(BuildConfig.PLAYER_URL) else web.restoreState(savedInstanceState)
+        // First a tiny built-in page, to learn whether this TV's web engine can draw anything at all.
+        web.loadDataWithBaseURL(null, "<html><body style='background:#0B1530'><script>RoutecastNative.hello()</script></body></html>", "text/html", "utf-8", null)
+        main.postDelayed({ if (phase == "test") { say("Web engine test page: NO ANSWER after 8 s (it cannot run pages)."); openPlayer() } }, 8_000)
         web.requestFocus()
         askToOpenOnPowerUp()
     }
@@ -164,7 +171,39 @@ class MainActivity : Activity() {
         status.visibility = View.VISIBLE
     }
 
-    private val retryLoad = Runnable { say("Opening ${BuildConfig.PLAYER_URL}"); web.loadUrl(BuildConfig.PLAYER_URL) }
+    private fun openPlayer() {
+        if (phase == "player") return
+        phase = "player"
+        say("Opening ${BuildConfig.PLAYER_URL}")
+        startedAt = System.currentTimeMillis()
+        web.loadUrl(BuildConfig.PLAYER_URL)
+        main.postDelayed(watchdog, 20_000)
+    }
+
+    /** Plan B: build the whole page ourselves and give it to the web engine as text, with nothing left for it to fetch. */
+    private fun handOver() {
+        if (handedOver) return
+        handedOver = true
+        say("Plan B: giving the web engine the whole page as text.")
+        Thread {
+            try {
+                val html = net.wholePage(BuildConfig.PLAYER_URL)
+                main.post {
+                    if (isFinishing) return@post
+                    web.stopLoading()
+                    failed = false
+                    startedAt = System.currentTimeMillis()
+                    web.loadDataWithBaseURL(BuildConfig.PLAYER_URL, html, "text/html", "utf-8", BuildConfig.PLAYER_URL)
+                }
+            } catch (e: Exception) {
+                main.post { say("Plan B could not fetch the page: ${e.javaClass.simpleName}: ${e.message}") }
+            }
+        }.start()
+    }
+
+    private val retryLoad = Runnable {
+        if (handedOver) { handedOver = false; handOver() } else { say("Opening ${BuildConfig.PLAYER_URL}"); web.loadUrl(BuildConfig.PLAYER_URL) }
+    }
 
     private fun fail(line: String, retry: Boolean = true) {
         failed = true
@@ -182,12 +221,8 @@ class MainActivity : Activity() {
             if (finished || isFinishing) return
             rounds += 1
             say("Still opening after ${rounds * 20} s. Web engine progress $progress%.")
-            if (rounds == 3) {
-                say("Starting the page again without the cache.")
-                web.stopLoading()
-                web.settings.cacheMode = WebSettings.LOAD_NO_CACHE
-                web.loadUrl(BuildConfig.PLAYER_URL)
-            }
+            say("Files the web engine has asked for so far: $asked.")
+            if (rounds == 1) handOver()
             if (rounds < 9) main.postDelayed(this, 20_000)
         }
     }
@@ -245,11 +280,6 @@ class MainActivity : Activity() {
         if (hasFocus) hideSystemBars()
     }
 
-    override fun onSaveInstanceState(outState: Bundle) {
-        super.onSaveInstanceState(outState)
-        web.saveState(outState)
-    }
-
     // Kiosk: the remote's Back button does nothing. Menu reloads the player.
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
         if (keyCode == KeyEvent.KEYCODE_BACK) return true
@@ -270,6 +300,10 @@ class MainActivity : Activity() {
         @JavascriptInterface fun announce(english: String, malayalam: String) = announcer.say(english, malayalam)
         @JavascriptInterface fun voice(): String = announcer.status()
         @JavascriptInterface fun reload() { main.post { web.reload() } }
+        @JavascriptInterface fun get(url: String, headers: String): String = net.getText(url, headers)
+        @JavascriptInterface fun hello() {
+            main.post { if (phase == "test") { engineOk = true; say("Web engine test page: OK (it can run pages)."); openPlayer() } }
+        }
         @JavascriptInterface fun post(url: String, body: String, headers: String): String = net.post(url, body, headers)
     }
 }
