@@ -42,6 +42,9 @@ class MainActivity : Activity() {
     private lateinit var status: TextView
     private val lines = ArrayList<String>()
     private var failed = false
+    private var finished = false
+    private var progress = 0
+    private var startedAt = 0L
     private val main = Handler(Looper.getMainLooper())
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -67,7 +70,11 @@ class MainActivity : Activity() {
         say("Routecast player ${BuildConfig.VERSION_NAME}  ·  Android ${Build.VERSION.RELEASE}")
         say("Web engine: " + webEngine())
         say("Internet: " + if (online()) "connected" else "NOT CONNECTED. Connect the TV to Wi-Fi.")
+        say("TV clock: " + java.text.SimpleDateFormat("d MMM yyyy HH:mm", java.util.Locale.US).format(java.util.Date()) + "  (must be right)")
         say("Opening ${BuildConfig.PLAYER_URL}")
+        startedAt = System.currentTimeMillis()
+        directCheck()
+        main.postDelayed(watchdog, 20_000)
 
         with(web.settings) {
             javaScriptEnabled = true
@@ -80,6 +87,8 @@ class MainActivity : Activity() {
         }
         web.addJavascriptInterface(Bridge(), "RoutecastNative")
         web.webChromeClient = object : WebChromeClient() {
+            override fun onProgressChanged(view: WebView?, newProgress: Int) { progress = newProgress }
+
             override fun onConsoleMessage(m: ConsoleMessage): Boolean {
                 if (m.messageLevel() == ConsoleMessage.MessageLevel.ERROR) {
                     fail("Page error: ${m.message()} (${m.sourceId().substringAfterLast('/')}:${m.lineNumber()})", retry = false)
@@ -88,11 +97,16 @@ class MainActivity : Activity() {
             }
         }
         web.webViewClient = object : WebViewClient() {
-            override fun onPageStarted(view: WebView?, url: String?, favicon: android.graphics.Bitmap?) { failed = false }
+            override fun onPageStarted(view: WebView?, url: String?, favicon: android.graphics.Bitmap?) { failed = false; finished = false }
+
+            override fun onReceivedHttpError(view: WebView?, request: WebResourceRequest?, response: android.webkit.WebResourceResponse?) {
+                if (request?.isForMainFrame == true) fail("The server answered ${response?.statusCode} for the player page. Trying again in 15 s.")
+            }
 
             override fun onPageFinished(view: WebView?, url: String?) {
                 if (failed) return
-                say("Page loaded.")
+                finished = true
+                say("Page loaded in ${(System.currentTimeMillis() - startedAt) / 1000} s.")
                 main.postDelayed({ if (!failed) status.visibility = View.GONE }, 6_000)
             }
 
@@ -126,18 +140,54 @@ class MainActivity : Activity() {
 
     private fun say(line: String) {
         lines.add(line)
-        while (lines.size > 9) lines.removeAt(0)
+        while (lines.size > 12) lines.removeAt(0)
         status.text = lines.joinToString("\n")
         status.visibility = View.VISIBLE
     }
+
+    private val retryLoad = Runnable { say("Opening ${BuildConfig.PLAYER_URL}"); web.loadUrl(BuildConfig.PLAYER_URL) }
 
     private fun fail(line: String, retry: Boolean = true) {
         failed = true
         say(line)
         if (retry) {
-            main.removeCallbacksAndMessages(null)
-            main.postDelayed({ say("Opening ${BuildConfig.PLAYER_URL}"); web.loadUrl(BuildConfig.PLAYER_URL) }, 15_000)
+            main.removeCallbacks(retryLoad)
+            main.postDelayed(retryLoad, 15_000)
         }
+    }
+
+    /** Every 20 s until the page is up: say how far the web engine got, and after a minute start over without its cache. */
+    private val watchdog = object : Runnable {
+        var rounds = 0
+        override fun run() {
+            if (finished || isFinishing) return
+            rounds += 1
+            say("Still opening after ${rounds * 20} s. Web engine progress $progress%.")
+            if (rounds == 3) {
+                say("Starting the page again without the cache.")
+                web.stopLoading()
+                web.settings.cacheMode = WebSettings.LOAD_NO_CACHE
+                web.loadUrl(BuildConfig.PLAYER_URL)
+            }
+            if (rounds < 9) main.postDelayed(this, 20_000)
+        }
+    }
+
+    /** Reaches the server without the web engine, to tell a network or clock problem from a web-engine problem. */
+    private fun directCheck() {
+        Thread {
+            val t0 = System.currentTimeMillis()
+            val line = try {
+                val c = java.net.URL("https://app.routecast.in/api/health").openConnection() as java.net.HttpURLConnection
+                c.connectTimeout = 15_000; c.readTimeout = 15_000
+                val code = c.responseCode
+                c.disconnect()
+                "Direct check of the server: answered $code in ${System.currentTimeMillis() - t0} ms."
+            } catch (e: Exception) {
+                "Direct check of the server FAILED: ${e.javaClass.simpleName}: ${e.message}"
+            }
+            main.post { if (!isFinishing) say(line) }
+        }.start()
     }
 
     private fun webEngine(): String = try {
