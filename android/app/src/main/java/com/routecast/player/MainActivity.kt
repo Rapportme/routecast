@@ -40,6 +40,7 @@ class MainActivity : Activity() {
     private lateinit var web: WebView
     private lateinit var announcer: Announcer
     private lateinit var status: TextView
+    private lateinit var net: NativeNet
     private val lines = ArrayList<String>()
     private var failed = false
     private var finished = false
@@ -52,6 +53,7 @@ class MainActivity : Activity() {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
 
+        net = NativeNet(this, "https://app.routecast.in/")
         web = WebView(this)
         web.setBackgroundColor(Color.rgb(11, 21, 48))
         // Status panel: says what the app is doing until the player is on screen, and stays up if something fails.
@@ -96,7 +98,24 @@ class MainActivity : Activity() {
                 return true
             }
         }
+        // The service worker's own requests go the same way.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            try {
+                android.webkit.ServiceWorkerController.getInstance().setServiceWorkerClient(object : android.webkit.ServiceWorkerClient() {
+                    override fun shouldInterceptRequest(request: WebResourceRequest): android.webkit.WebResourceResponse? = net.get(request, false)
+                })
+            } catch (_: Exception) {}
+        }
         web.webViewClient = object : WebViewClient() {
+            // Fetch the player's files with Android's networking (this TV's web engine never gets an answer by itself).
+            override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest): android.webkit.WebResourceResponse? {
+                val r = net.get(request, request.isForMainFrame)
+                if (request.isForMainFrame && r != null && r.statusCode == 504) {
+                    main.post { fail("Could not reach the server: ${net.lastError}. Trying again in 15 s.") }
+                }
+                return r
+            }
+
             override fun onPageStarted(view: WebView?, url: String?, favicon: android.graphics.Bitmap?) { failed = false; finished = false }
 
             override fun onReceivedHttpError(view: WebView?, request: WebResourceRequest?, response: android.webkit.WebResourceResponse?) {
@@ -251,5 +270,6 @@ class MainActivity : Activity() {
         @JavascriptInterface fun announce(english: String, malayalam: String) = announcer.say(english, malayalam)
         @JavascriptInterface fun voice(): String = announcer.status()
         @JavascriptInterface fun reload() { main.post { web.reload() } }
+        @JavascriptInterface fun post(url: String, body: String, headers: String): String = net.post(url, body, headers)
     }
 }
