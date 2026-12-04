@@ -586,6 +586,7 @@ function playerConfig(screen) {
       music_on: Number(s.music_on ?? 1), music_volume: Number(s.music_volume ?? 70),
       ad_sound: Number(s.ad_sound ?? 1), ad_volume: Number(s.ad_volume ?? 100),
       video_song_every: Number(s.video_song_every ?? 4), stop_announce: Number(s.stop_announce ?? 0),
+      max_ad_seconds: Number(s.max_ad_seconds) || 30,
     },
   };
   payload.version = crypto.createHash('sha1').update(JSON.stringify(payload)).digest('hex').slice(0, 12);

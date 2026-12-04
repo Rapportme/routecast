@@ -181,6 +181,10 @@ const MIGRATIONS = [
     ('video_song_every','4'),
     ('stop_announce','0');
   `,
+  // 4: an ad slot never runs longer than this, whatever the length of the uploaded video.
+  `
+  INSERT INTO settings (key, value) VALUES ('max_ad_seconds','30');
+  `,
 ];
 
 function migrate(db) {

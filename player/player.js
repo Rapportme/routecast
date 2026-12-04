@@ -541,14 +541,15 @@
       body.classList.toggle('mode-full', it.mode === 'full');
       if (it.mode === 'panel') $('full-slot').innerHTML = ''; else $('panel-slot').innerHTML = houseHtml('panel');
       slot.innerHTML = '';
-      let secs = it.creative?.duration_s || cfg?.settings?.default_image_seconds || 15;
+      const cap = Math.max(5, setting('max_ad_seconds', 30)); // no ad slot runs longer than this
+      let secs = Math.min(cap, it.creative?.duration_s || cfg?.settings?.default_image_seconds || 15);
       if (it.builtin || !it.creative) {
         slot.innerHTML = houseHtml(it.mode);
         secs = 12;
         music.unblock('ad');
       } else if (it.creative.mime.startsWith('video')) {
         const song = it.kind === 'song';
-        secs = song ? 900 : Math.max(secs, 5) + 5; // safety net if 'ended' never fires
+        secs = song ? 900 : cap; // an ad video plays to its end or to the slot limit, whichever comes first
         this.remaining = secs * 1000;
         const v = document.createElement('video');
         v.playsInline = true; v.preload = 'auto'; v.className = 'fade';
