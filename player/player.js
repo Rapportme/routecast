@@ -2,13 +2,14 @@
  * Runs in the Android shell's WebView (or any browser for testing).
  * - Pulls its config (route, stops, ads) from the server and keeps a local copy for offline use.
  * - Caches every ad file on the device so playback never waits on 4G.
- * - Tracks the bus along its route from GPS and announces each stop.
+ * - Tracks the bus along its route from GPS and shows the next stop along the bottom.
+ * - Plays songs under the ads; an ad with its own sound pauses the song and the song picks up after it.
  * - Logs every ad play with time and place, and uploads logs in batches.
  * URL options: ?key=rc_…  &sim=1 (simulated drive)  &diag=1 (status overlay)
  */
 (() => {
   'use strict';
-  const APP_VERSION = 'web-1.0.0';
+  const APP_VERSION = 'web-1.1.0';
   const W = 1280, H = 720;
   const qs = new URLSearchParams(location.search);
   const $ = (id) => document.getElementById(id);
@@ -79,7 +80,9 @@
     track.reset();
     buildLoop();
     renderStops();
+    music.sync();
   }
+  const setting = (k, d) => { const v = cfg?.settings?.[k]; return v === undefined || v === null || Number.isNaN(v) ? d : v; };
 
   // ---------- media cache (Cache Storage) ----------
   const CACHE = 'rc-media-v1';
@@ -89,6 +92,7 @@
     const urls = new Set();
     for (const it of [...(cfg.items || []), ...(cfg.house || [])]) if (it.creative?.url) urls.add(it.creative.url);
     for (const s of cfg.stops || []) if (s.audio_url) urls.add(s.audio_url);
+    for (const s of cfg.songs || []) if (s.url) urls.add(s.url);
     try {
       const cache = await caches.open(CACHE);
       for (const u of urls) {
@@ -109,8 +113,8 @@
     if ('caches' in window) {
       try {
         const cache = await caches.open(CACHE);
-        let r = await cache.match(u);
-        if (!r) { const net = await fetch(API + u); if (net.ok) { await cache.put(u, net.clone()); r = net; } }
+        const r = await cache.match(u);
+        // Not on the device yet: play straight from the server now; cacheMedia() keeps a copy for next time.
         if (r) { const url = URL.createObjectURL(await r.blob()); blobUrls.set(u, url); return url; }
       } catch {}
     }
@@ -142,14 +146,18 @@
   const trackerFresh = () => Date.now() - trackerAt < 15000;
   window.onNativeLocation = (lat, lng, speed, acc, ts) => { if (!trackerFresh()) onFix(+lat, +lng, speed == null ? NaN : +speed, acc == null ? null : +acc, ts ? +ts : Date.now()); };
 
+  let lastCmd = store.get('rc_cmd');
+  function runCmd(cmd) { if (String(cmd).startsWith('sound-test:')) soundTest(cmd); }
+
   async function pollTracker() {
     if (KEY) {
       try {
         const r = await fetch(`${API}/api/player/position`, { headers: { 'X-Device-Key': KEY }, cache: 'no-store' });
         if (r.status === 200) {
           const p = await r.json();
-          diag.tracker = `${p.age_s}s old`;
-          if (p.age_s <= 30) {
+          if (p.cmd && p.cmd !== lastCmd) { lastCmd = p.cmd; store.set('rc_cmd', p.cmd); runCmd(p.cmd); }
+          diag.tracker = p.linked === false ? 'not linked' : `${p.age_s}s old`;
+          if (p.linked !== false && p.age_s <= 30 && !qs.get('sim')) {
             trackerAt = Date.now();
             if (p.ts !== trackerTs) { trackerTs = p.ts; onFix(+p.lat, +p.lng, p.speed == null ? NaN : +p.speed, null, Date.now() - p.age_s * 1000); }
           }
@@ -160,8 +168,8 @@
   }
 
   function startGps() {
+    pollTracker(); // also carries commands from the dashboard
     if (qs.get('sim')) return startSim();
-    pollTracker();
     if (window.RoutecastNative) return; // shell will call onNativeLocation
     if ('geolocation' in navigator) {
       navigator.geolocation.watchPosition(
@@ -248,7 +256,7 @@
       // arrival announcement
       if (this.announced !== this.next && dn <= arriveR) {
         this.announced = this.next;
-        arrive(ns);
+        if (setting('stop_announce', 0)) arrive(ns);
       }
     },
   };
@@ -300,56 +308,150 @@
     }
     up.style.display = up.children.length ? '' : 'none';
     // full-screen bar
-    $('fb-name').textContent = ns ? ns.name_en : (cfg?.route ? `Route ${cfg.route.code}` : 'Routecast');
+    const near = !!(ns && pos && dist(pos, ns) <= (cfg?.settings?.arrive_radius_m || 150));
+    body.classList.toggle('near', near);
+    $('fb-label').textContent = !ns ? (cfg?.route ? 'ROUTE' : '') : near ? 'ARRIVING NOW' : 'NEXT STOP';
+    $('fb-name').textContent = ns ? ns.name_en : (cfg?.route ? `${cfg.route.code} · ${cfg.route.name}` : 'Routecast');
     $('fb-ml').textContent = ns?.name_ml || '';
     const m = ns ? etaMinutes(track.next) : null;
-    $('fb-min').textContent = m === null ? '' : `${Math.max(1, Math.round(m))} min`;
+    $('fb-min').textContent = m === null || near ? '' : `${Math.max(1, Math.round(m))} min`;
   }
   setInterval(renderStops, 5000);
 
-  // ---------- announcements ----------
-  let audioCtx = null;
-  function chime() {
-    try {
-      audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)();
-      const t = audioCtx.currentTime;
-      [[880, 0], [660, 0.28]].forEach(([f, d]) => {
-        const o = audioCtx.createOscillator(), g = audioCtx.createGain();
-        o.frequency.value = f; o.type = 'sine';
-        g.gain.setValueAtTime(0.0001, t + d); g.gain.exponentialRampToValueAtTime(0.35, t + d + 0.02); g.gain.exponentialRampToValueAtTime(0.0001, t + d + 0.5);
-        o.connect(g).connect(audioCtx.destination); o.start(t + d); o.stop(t + d + 0.55);
-      });
-    } catch {}
+  // ---------- sound ----------
+  // One speaker, three users. Highest first: a test or stop announcement, an ad with its own sound, the songs.
+  // Whoever is higher pauses the ones below, and they pick up where they stopped.
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const sound = { autoplay: null, chime: null, test: null };
+
+  // A two-note chime, built once as a small WAV so it plays the same way as every other sound.
+  let chimeUrl = null;
+  function chimeSrc() {
+    if (chimeUrl) return chimeUrl;
+    const rate = 22050, n = Math.floor(rate * 0.95), pcm = new Int16Array(n);
+    for (const [f, at] of [[880, 0], [660, 0.3]]) {
+      for (let i = 0; i < rate * 0.6; i++) {
+        const k = Math.floor(at * rate) + i; if (k >= n) break;
+        const t = i / rate;
+        pcm[k] += Math.round(Math.sin(2 * Math.PI * f * t) * Math.min(1, t / 0.015) * Math.exp(-t * 6) * 11000);
+      }
+    }
+    const h = new DataView(new ArrayBuffer(44)), str = (o, x) => { for (let i = 0; i < x.length; i++) h.setUint8(o + i, x.charCodeAt(i)); };
+    str(0, 'RIFF'); h.setUint32(4, 36 + n * 2, true); str(8, 'WAVEfmt '); h.setUint32(16, 16, true); h.setUint16(20, 1, true); h.setUint16(22, 1, true);
+    h.setUint32(24, rate, true); h.setUint32(28, rate * 2, true); h.setUint16(32, 2, true); h.setUint16(34, 16, true); str(36, 'data'); h.setUint32(40, n * 2, true);
+    chimeUrl = URL.createObjectURL(new Blob([h.buffer, pcm.buffer], { type: 'audio/wav' }));
+    return chimeUrl;
+  }
+  // Plays one sound to its end. Answers 'ok', 'blocked' (the TV refused to start sound), 'error' or 'timeout'.
+  function playClip(src, vol = 1, maxMs = 20000) {
+    return new Promise((res) => {
+      let done = false; const a = new Audio();
+      const end = (r) => { if (done) return; done = true; clearTimeout(t); try { a.pause(); } catch {} res(r); };
+      const t = setTimeout(() => end('timeout'), maxMs);
+      a.volume = vol; a.onended = () => end('ok'); a.onerror = () => end('error'); a.src = src;
+      try { const p = a.play(); if (p && p.catch) p.catch((e) => end(e && e.name === 'NotAllowedError' ? 'blocked' : 'error')); } catch { end('error'); }
+    });
+  }
+  function voices() {
+    if (window.RoutecastNative?.voice) { try { return 'tv ' + window.RoutecastNative.voice(); } catch {} }
+    if (!('speechSynthesis' in window)) return 'none';
+    const v = speechSynthesis.getVoices();
+    const has = (l) => v.some((x) => x.lang && x.lang.toLowerCase().startsWith(l));
+    return v.length ? `${v.length}${has('en') ? ' en' : ''}${has('ml') ? ' ml' : ''}` : 'none';
   }
   function speak(text, lang) {
     return new Promise((res) => {
-      if (!('speechSynthesis' in window)) return res();
+      if (!('speechSynthesis' in window)) return res('unsupported');
       try {
         const u = new SpeechSynthesisUtterance(text); u.lang = lang; u.rate = 0.95;
         const v = speechSynthesis.getVoices().find((x) => x.lang && x.lang.toLowerCase().startsWith(lang.slice(0, 2)));
-        if (v) u.voice = v; else if (lang.startsWith('ml')) return res(); // no Malayalam voice installed
-        u.onend = res; u.onerror = res; speechSynthesis.speak(u); setTimeout(res, 8000);
-      } catch { res(); }
+        if (v) u.voice = v; else if (lang.startsWith('ml')) return res('no-voice'); // no Malayalam voice installed
+        u.onend = () => res('ok'); u.onerror = () => res('error'); speechSynthesis.speak(u); setTimeout(() => res('timeout'), 12000);
+      } catch { res('error'); }
     });
   }
-  async function announce(stop) {
-    chime();
-    await new Promise((r) => setTimeout(r, 900));
-    if (stop.audio_url) {
-      try { const a = new Audio(await mediaSrc(stop.audio_url)); await a.play(); return; } catch {}
-    }
-    const sp = sponsorFor(stop.id);
-    const en = `Next stop, ${stop.name_en}.${sp ? ` Brought to you by ${sp}.` : ''}`;
-    const ml = stop.name_ml ? `അടുത്ത സ്റ്റോപ്പ്, ${stop.name_ml}` : '';
+  async function say(en, ml) {
     // Inside the Android app, use Android's own text-to-speech (it has Malayalam voices).
-    if (window.RoutecastNative?.announce) { try { window.RoutecastNative.announce(en, ml); return; } catch {} }
-    await speak(en, 'en-IN');
+    if (window.RoutecastNative?.announce) { try { window.RoutecastNative.announce(en, ml || ''); await sleep(2500 + 75 * (en.length + (ml || '').length)); return 'tv'; } catch {} }
+    const r = await speak(en, 'en-IN');
     if (ml) await speak(ml, 'ml-IN');
+    return r;
+  }
+  async function announce(stop) {
+    sound.chime = await playClip(chimeSrc(), 1, 3000);
+    if (stop.audio_url && (await playClip(await mediaSrc(stop.audio_url), 1, 30000)) === 'ok') return;
+    const sp = sponsorFor(stop.id);
+    await say(`Next stop, ${stop.name_en}.${sp ? ` Brought to you by ${sp}.` : ''}`, stop.name_ml ? `അടുത്ത സ്റ്റോപ്പ്, ${stop.name_ml}` : '');
   }
 
-  let arriving = false;
+  // Songs: audio files play one after another under the ads. Anything in `blocks` (an ad with sound, a test) pauses them.
+  const music = {
+    el: null, cur: null, order: [], blocks: new Set(), fadeT: null, gen: 0, fails: 0, state: 'off',
+    list() { return setting('music_on', 1) ? (cfg?.songs || []).filter((x) => x.mime.startsWith('audio')) : []; },
+    vol() { return Math.max(0, Math.min(1, setting('music_volume', 70) / 100)); },
+    sync() {
+      const list = this.list();
+      if (!list.length || (this.cur && !list.some((x) => x.id === this.cur.id))) {
+        this.gen++; this.cur = null; clearInterval(this.fadeT);
+        if (this.el) { try { this.el.pause(); } catch {} }
+        this.state = list.length ? 'idle' : 'off';
+        if (!list.length) return;
+      }
+      if (this.blocks.size) return this.pause();
+      if (!this.cur) return this.nextSong();
+      this.play();
+    },
+    block(why) { this.blocks.add(why); this.sync(); },
+    unblock(why) { if (this.blocks.delete(why)) this.sync(); },
+    fade(to, ms, then) {
+      clearInterval(this.fadeT);
+      const a = this.el; if (!a) return;
+      const from = a.volume, t0 = Date.now();
+      this.fadeT = setInterval(() => {
+        const k = Math.min(1, (Date.now() - t0) / ms);
+        try { a.volume = from + (to - from) * k; } catch {}
+        if (k >= 1) { clearInterval(this.fadeT); if (then) then(); }
+      }, 50);
+    },
+    async nextSong() {
+      const list = this.list(); if (!list.length) return;
+      const my = ++this.gen;
+      if (!this.order.length) {
+        this.order = list.map((x) => x.id).sort(() => Math.random() - 0.5);
+        if (list.length > 1 && this.cur && this.order[0] === this.cur.id) this.order.push(this.order.shift());
+      }
+      const id = this.order.shift();
+      const song = list.find((x) => x.id === id) || list[0];
+      this.cur = song;
+      if (!this.el) {
+        this.el = new Audio(); this.el.preload = 'auto';
+        this.el.onended = () => { this.fails = 0; this.nextSong(); };
+        this.el.onerror = () => { this.state = 'error'; this.fails++; const g = this.gen; setTimeout(() => { if (g === this.gen) this.nextSong(); }, Math.min(60000, 3000 * this.fails)); };
+      }
+      const src = await mediaSrc(song.url);
+      if (my !== this.gen) return;
+      this.el.src = src;
+      if (this.blocks.size) { this.state = 'paused'; return; }
+      this.play();
+    },
+    play() {
+      const a = this.el; if (!a || !this.cur) return;
+      if (!a.paused) { this.state = 'playing'; return this.fade(this.vol(), 400); }
+      try { a.volume = 0; } catch {}
+      const p = a.play();
+      const ok = () => { this.state = 'playing'; sound.autoplay = 'ok'; this.fade(this.vol(), 600); };
+      if (p && p.then) p.then(ok, (e) => { if (e && e.name === 'NotAllowedError') { this.state = 'blocked'; sound.autoplay = 'blocked'; } });
+      else ok();
+    },
+    pause() {
+      const a = this.el; if (!a || a.paused) { if (this.cur) this.state = 'paused'; return; }
+      this.state = 'paused';
+      this.fade(0, 300, () => { if (this.blocks.size) try { a.pause(); } catch {} });
+    },
+  };
+
+  // A stop takes over the screen and speaks only when "Announce stops" is switched on. Whatever was playing waits and then carries on.
   function arrive(stop) {
-    arriving = true;
     $('ar-name').textContent = stop.name_en;
     $('ar-ml').textContent = stop.name_ml ? `${stop.name_ml} എത്തി` : '';
     const sp = sponsorFor(stop.id);
@@ -358,15 +460,33 @@
     $('strip-l').textContent = 'Please check your belongings';
     $('strip-r').textContent = after ? `Next: ${after.name_en}` : (cfg?.settings?.house_strip_contact || 'routecast.in');
     body.classList.add('arriving');
-    player.pause();
-    announce(stop);
-    setTimeout(() => {
-      arriving = false;
+    player.hold('stop'); music.block('stop');
+    const t0 = Date.now();
+    announce(stop).then(async () => {
+      await sleep(Math.max(0, (cfg?.settings?.arrive_seconds || 10) * 1000 - (Date.now() - t0)));
       body.classList.remove('arriving');
       $('strip-l').textContent = cfg?.settings?.house_strip_text || 'Advertise on this route';
       $('strip-r').textContent = cfg?.settings?.house_strip_contact || 'routecast.in';
-      player.resume();
-    }, (cfg?.settings?.arrive_seconds || 10) * 1000);
+      player.release('stop'); music.unblock('stop');
+    });
+  }
+
+  // Asked for from the dashboard: prove this TV can make sound, and report exactly what happened.
+  let testing = false;
+  async function soundTest(id) {
+    if (testing) return; testing = true;
+    const res = { id, at: new Date().toISOString() };
+    $('toast').textContent = 'Sound test: you should hear a chime, then a voice'; body.classList.add('toast');
+    player.hold('test'); music.block('test');
+    await sleep(400);
+    res.chime = await playClip(chimeSrc(), 1, 3000);
+    res.voices = voices();
+    res.speech = await say('This is a Routecast sound test.', '');
+    sound.test = res;
+    body.classList.remove('toast');
+    player.release('test'); music.unblock('test');
+    testing = false;
+    report();
   }
 
   // ---------- ad loop ----------
@@ -395,18 +515,28 @@
     diag.loop = `${prem.length}P ${std.length}S ${houseCount}H`;
   }
 
+  const videoSongs = () => (setting('music_on', 1) ? (cfg?.songs || []).filter((x) => x.mime.startsWith('video')) : []);
+
   const player = {
-    timer: null, current: null, startedAt: 0, el: null, paused: false,
+    timer: null, current: null, el: null, gen: 0, holds: new Set(),
+    remaining: 0, endsAt: 0, segStart: 0, playedMs: 0, firstAt: 0, sinceSong: 0, songI: 0,
+    get held() { return this.holds.size > 0; },
     async next() {
       clearTimeout(this.timer);
-      if (this.paused) return;
+      if (this.held) { this.finishLog(); this.current = null; return; } // release() starts the next one
       if (!loop.length) buildLoop();
-      const it = loop[li % loop.length]; li++;
+      const vs = videoSongs(), every = setting('video_song_every', 4);
+      let it;
+      if (vs.length && every > 0 && this.sinceSong >= every) {
+        it = { kind: 'song', tier: 'song', mode: 'full', creative: vs[this.songI++ % vs.length] }; this.sinceSong = 0;
+      } else { it = loop[li % loop.length]; li++; this.sinceSong++; }
       await this.show(it);
     },
     async show(it) {
       this.finishLog();
-      this.current = it; this.startedAt = Date.now();
+      const my = ++this.gen;
+      clearTimeout(this.timer);
+      this.current = it; this.el = null; this.playedMs = 0; this.segStart = 0; this.firstAt = Date.now();
       const slot = it.mode === 'full' ? $('full-slot') : $('panel-slot');
       body.classList.toggle('mode-full', it.mode === 'full');
       if (it.mode === 'panel') $('full-slot').innerHTML = ''; else $('panel-slot').innerHTML = houseHtml('panel');
@@ -415,35 +545,73 @@
       if (it.builtin || !it.creative) {
         slot.innerHTML = houseHtml(it.mode);
         secs = 12;
+        music.unblock('ad');
       } else if (it.creative.mime.startsWith('video')) {
+        const song = it.kind === 'song';
+        secs = song ? 900 : Math.max(secs, 5) + 5; // safety net if 'ended' never fires
+        this.remaining = secs * 1000;
         const v = document.createElement('video');
-        v.muted = true; v.playsInline = true; v.autoplay = true; v.className = 'fade';
-        v.src = await mediaSrc(it.creative.url);
-        v.onended = () => this.next();
-        v.onerror = () => this.next();
+        v.playsInline = true; v.preload = 'auto'; v.className = 'fade';
+        v.muted = !(song || setting('ad_sound', 1));
+        try { v.volume = Math.max(0, Math.min(1, (song ? setting('music_volume', 70) : setting('ad_volume', 100)) / 100)); } catch {}
+        const src = await mediaSrc(it.creative.url);
+        if (my !== this.gen) return;
+        v.onended = () => { if (my === this.gen) this.next(); };
+        v.onerror = () => { if (my === this.gen) this.next(); };
+        v.onloadedmetadata = () => {
+          if (my !== this.gen) return;
+          // Only a video that really has sound takes the speaker from the songs.
+          if (!v.muted && v.mozHasAudio !== false) music.block('ad'); else music.unblock('ad');
+          if (song && isFinite(v.duration) && v.duration > 0) { this.remaining = (v.duration - v.currentTime + 5) * 1000; if (!this.held) this.arm(); }
+        };
+        v.src = src;
         slot.appendChild(v); this.el = v;
-        v.play().catch(() => {});
-        secs = Math.max(secs, 5) + 5; // safety net if 'ended' never fires
+        if (!this.held) this.playVideo();
       } else {
+        this.remaining = secs * 1000;
         const img = document.createElement('img'); img.className = 'fade'; img.alt = '';
-        img.src = await mediaSrc(it.creative.url);
+        const src = await mediaSrc(it.creative.url);
+        if (my !== this.gen) return;
+        img.src = src;
         slot.appendChild(img); this.el = img;
+        music.unblock('ad');
       }
-      this.timer = setTimeout(() => this.next(), secs * 1000);
+      this.remaining = secs * 1000;
+      if (!this.held) this.arm();
       renderStops();
     },
-    pause() {
-      this.paused = true; clearTimeout(this.timer);
-      if (this.el && this.el.tagName === 'VIDEO') try { this.el.pause(); } catch {}
-      this.finishLog();
+    playVideo() {
+      const v = this.el; if (!v || v.tagName !== 'VIDEO') return;
+      const p = v.play();
+      if (p && p.catch) p.then(() => { if (!v.muted) sound.autoplay = 'ok'; }, (e) => {
+        // The TV refused to start a video with sound by itself: show it silent instead of a blank screen.
+        if (e && e.name === 'NotAllowedError' && !v.muted) { sound.autoplay = 'blocked'; v.muted = true; music.unblock('ad'); v.play().catch(() => {}); }
+      });
     },
-    resume() { this.paused = false; this.next(); },
+    arm() {
+      clearTimeout(this.timer);
+      this.segStart = Date.now(); this.endsAt = Date.now() + this.remaining;
+      this.timer = setTimeout(() => this.next(), this.remaining);
+    },
+    // Freeze the current ad or song exactly where it is…
+    hold(why) {
+      const was = this.held; this.holds.add(why); if (was) return;
+      clearTimeout(this.timer);
+      if (this.segStart) { this.playedMs += Date.now() - this.segStart; this.remaining = Math.max(1500, this.endsAt - Date.now()); this.segStart = 0; }
+      if (this.el && this.el.tagName === 'VIDEO') try { this.el.pause(); } catch {}
+    },
+    // …and carry on from the same point.
+    release(why) {
+      if (!this.holds.delete(why) || this.held) return;
+      if (!this.current) return this.next();
+      this.playVideo(); this.arm();
+    },
     finishLog() {
-      const it = this.current; if (!it || !this.startedAt) return;
-      const secs = (Date.now() - this.startedAt) / 1000;
-      this.startedAt = 0;
-      if (it.tier === 'house' || !it.booking_id || secs < 3) return;
-      logPlay(it, secs);
+      const it = this.current; if (!it || !this.firstAt) return;
+      const ms = this.playedMs + (this.segStart ? Date.now() - this.segStart : 0), at = this.firstAt;
+      this.firstAt = 0; this.playedMs = 0; this.segStart = 0;
+      if (it.tier === 'house' || !it.booking_id || ms < 3000) return;
+      logPlay(it, ms / 1000, at);
     },
   };
 
@@ -464,12 +632,12 @@
   let plays = store.get('rc_plays', []);
   let positions = [];
   let seq = store.get('rc_seq', 0);
-  function logPlay(it, secs) {
+  function logPlay(it, secs, at) {
     seq++; store.set('rc_seq', seq);
     plays.push({
       client_id: `${Date.now().toString(36)}-${seq}`,
       booking_id: it.booking_id, creative_id: it.creative?.id, advertiser_id: it.advertiser_id, tier: it.tier,
-      played_at: new Date(Date.now() - secs * 1000).toISOString(), duration_s: Math.round(secs * 10) / 10,
+      played_at: new Date(at || Date.now() - secs * 1000).toISOString(), duration_s: Math.round(secs * 10) / 10,
       lat: pos?.lat ?? null, lng: pos?.lng ?? null,
     });
     if (plays.length > 5000) plays = plays.slice(-5000);
@@ -485,6 +653,7 @@
       screen: `${innerWidth}x${innerHeight}`, uptime_min: Math.round(performance.now() / 60000),
       gps_age_s: diag.fix ? Math.round((Date.now() - diag.fix) / 1000) : null, cached: diag.cached ?? null,
       queue: plays.length, config: configVersion, error: diag.lastError || null,
+      sound: { autoplay: sound.autoplay, music: music.state, song: music.cur?.title || null, voices: voices(), test: sound.test },
     };
     try {
       const r = await fetch(`${API}/api/player/report`, {
@@ -509,6 +678,7 @@
       `gps ${pos ? `${pos.lat.toFixed(5)}, ${pos.lng.toFixed(5)}  ${(speedAvg * 3.6).toFixed(0)} km/h  ${Math.round((Date.now() - pos.ts) / 1000)}s ago` : 'no fix'}`,
       `tracker ${diag.tracker || '-'}${trackerFresh() ? '  (in use)' : ''}`,
       `stop last=${track.last} next=${track.next} dir=${track.dir}`,
+      `sound ${sound.autoplay || '-'}  music ${music.state}${music.cur ? ' · ' + music.cur.title : ''}  voices ${voices()}`,
       `loop ${diag.loop || '-'}  cached ${diag.cached ?? '-'}  queue ${plays.length}`,
       `report ${diag.lastReport ? Math.round((Date.now() - diag.lastReport) / 1000) + 's ago' : 'never'}  ${diag.lastError || ''}`,
     ].join('\n');
@@ -540,6 +710,7 @@
       startGps();
       player.next();
       setInterval(fetchConfig, 3 * 60 * 1000);
+      setInterval(cacheMedia, 10 * 60 * 1000); // picks up files that failed to download earlier
       setInterval(report, 60 * 1000);
       setTimeout(report, 10 * 1000);
       // reload the page once a day at ~03:30 IST to clear memory
@@ -551,5 +722,5 @@
   boot();
 
   // expose for testing
-  window.__rc = { track, get loop() { return loop; }, get pos() { return pos; }, arrive, player };
+  window.__rc = { track, get loop() { return loop; }, get pos() { return pos; }, arrive, player, music, sound, soundTest };
 })();

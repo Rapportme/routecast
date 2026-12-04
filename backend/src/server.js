@@ -172,6 +172,7 @@ const RESOURCES = {
     filters: ['advertiser_id', 'status', 'tier', 'bus_id', 'route_id'], order: 'start_date DESC, id DESC',
     roles: ['admin', 'sales'],
   },
+  songs: { table: 'songs', fields: ['title', 'active'], order: 'id', roles: ['admin', 'sales', 'tech'] },
   enquiries: { table: 'enquiries', fields: ['status'], filters: ['status', 'kind'], order: 'id DESC', roles: ['admin', 'sales'] },
 };
 
@@ -205,7 +206,7 @@ for (const [name, r] of Object.entries(RESOURCES)) {
     return decorate(name, [row])[0];
   });
 
-  if (name !== 'creatives' && name !== 'screens') {
+  if (name !== 'creatives' && name !== 'screens' && name !== 'songs') {
     app.post(base, { preHandler: [requireUser, canWrite] }, async (req, reply) => {
       const data = pick(req.body, r.fields);
       validate(name, data, null);
@@ -231,13 +232,13 @@ for (const [name, r] of Object.entries(RESOURCES)) {
     const row = one(`SELECT * FROM ${r.table} WHERE id = ?`, req.params.id);
     if (!row) throw httpError(404, 'Not found');
     run(`DELETE FROM ${r.table} WHERE id = ?`, req.params.id);
-    if (name === 'creatives' && row.file) fs.rm(path.join(MEDIA_DIR, row.file), { force: true }, () => {});
+    if ((name === 'creatives' || name === 'songs') && row.file) fs.rm(path.join(MEDIA_DIR, row.file), { force: true }, () => {});
     return { ok: true };
   });
 }
 
 function decorate(name, rows) {
-  if (name === 'creatives') return rows.map((r) => ({ ...r, url: mediaUrl(r.file) }));
+  if (name === 'creatives' || name === 'songs') return rows.map((r) => ({ ...r, url: mediaUrl(r.file) }));
   if (name === 'stops') return rows.map((r) => ({ ...r, audio_url: mediaUrl(r.audio_file) }));
   if (name === 'screens') {
     const now = Date.now();
@@ -355,6 +356,27 @@ app.post('/api/admin/stops/:id/audio', { preHandler: [requireUser, requireRole('
   if (stop.audio_file) fs.rm(path.join(MEDIA_DIR, stop.audio_file), { force: true }, () => {});
   run('UPDATE stops SET audio_file = ? WHERE id = ?', saved.file, stop.id);
   return decorate('stops', [one('SELECT * FROM stops WHERE id = ?', stop.id)])[0];
+});
+
+// ---------- songs ----------
+const SONG_OK = /^(audio\/(mpeg|mp3|mp4|x-m4a|m4a|aac|ogg|wav|x-wav|webm)|video\/(mp4|webm))$/;
+app.post('/api/admin/songs', { preHandler: [requireUser] }, async (req, reply) => {
+  const { fields, saved } = await readMultipart(req, SONG_OK);
+  if (!saved) throw httpError(400, 'Choose a song file (MP3, M4A or MP4)');
+  const mime = /m4a/.test(saved.mime) ? 'audio/mp4' : saved.mime === 'audio/mp3' ? 'audio/mpeg' : saved.mime;
+  const res = run('INSERT INTO songs (title, file, mime) VALUES (?,?,?)', String(fields.title || '').trim() || 'Untitled', saved.file, mime);
+  reply.code(201);
+  return decorate('songs', [one('SELECT * FROM songs WHERE id = ?', res.lastInsertRowid)])[0];
+});
+
+// Ask one screen to play a test sound. It picks this up with its next position check (every 2 s) and reports back.
+const screenCmd = new Map();
+app.post('/api/admin/screens/:id/sound-test', { preHandler: [requireUser] }, async (req) => {
+  const scr = one('SELECT id FROM screens WHERE id = ?', req.params.id);
+  if (!scr) throw httpError(404, 'Screen not found');
+  const cmd = `sound-test:${Date.now()}`;
+  screenCmd.set(scr.id, { cmd, at: Date.now() });
+  return { ok: true, cmd };
 });
 
 app.post('/api/admin/stops/reorder', { preHandler: [requireUser, requireRole('admin', 'tech')] }, async (req) => {
@@ -550,16 +572,20 @@ function playerConfig(screen) {
   const house = all('SELECT * FROM creatives WHERE is_house = 1 AND active = 1 ORDER BY id').map((c) => ({
     creative: { id: c.id, title: c.title, url: mediaUrl(c.file), mime: c.mime, duration_s: c.duration_s },
   }));
+  const songs = all('SELECT * FROM songs WHERE active = 1 ORDER BY id').map((x) => ({ id: x.id, title: x.title, url: mediaUrl(x.file), mime: x.mime }));
   const payload = {
     screen: { id: screen.id, label: screen.label },
     bus: bus ? { id: bus.id, reg_no: bus.reg_no, name: bus.name } : null,
     route: route ? { id: route.id, code: route.code, name: route.name } : null,
     stops: stops.map((x) => ({ id: x.id, seq: x.seq, name_en: x.name_en, name_ml: x.name_ml, lat: x.lat, lng: x.lng, radius_m: x.radius_m, audio_url: x.audio_url })),
-    items, sponsors, house,
+    items, sponsors, house, songs,
     settings: {
       arrive_radius_m: Number(s.arrive_radius_m), arrive_seconds: Number(s.arrive_seconds),
       default_image_seconds: Number(s.default_image_seconds),
       house_strip_text: s.house_strip_text, house_strip_contact: s.house_strip_contact,
+      music_on: Number(s.music_on ?? 1), music_volume: Number(s.music_volume ?? 70),
+      ad_sound: Number(s.ad_sound ?? 1), ad_volume: Number(s.ad_volume ?? 100),
+      video_song_every: Number(s.video_song_every ?? 4), stop_announce: Number(s.stop_announce ?? 0),
     },
   };
   payload.version = crypto.createHash('sha1').update(JSON.stringify(payload)).digest('hex').slice(0, 12);
@@ -658,12 +684,15 @@ if (tracker.configured && process.argv[2] !== 'create-admin') {
   }, 6 * 3600 * 1000).unref();
 }
 
-// Screen asks: where is my bus? Answers with the tracker's latest position, or 204 when there is none.
-app.get('/api/player/position', { preHandler: [requireScreen] }, async (req, reply) => {
+// Screen asks: where is my bus? Answers with the tracker's latest position ({linked:false} when there is none),
+// plus any command waiting for this screen.
+app.get('/api/player/position', { preHandler: [requireScreen] }, async (req) => {
   const bus = req.screen.bus_id ? one('SELECT tracker_imei FROM buses WHERE id = ?', req.screen.bus_id) : null;
   const d = bus?.tracker_imei ? tracker.latest.get(String(bus.tracker_imei)) : null;
-  if (!d) return reply.code(204).send();
-  return { lat: d.lat, lng: d.lng, speed: d.speed_kmh === null ? null : d.speed_kmh / 3.6, ts: d.ts, age_s: Math.max(0, Math.round((Date.now() - d.ts) / 1000)) };
+  const c = screenCmd.get(req.screen.id);
+  const cmd = c && Date.now() - c.at < 120000 ? c.cmd : undefined;
+  if (!d) return { linked: false, cmd };
+  return { lat: d.lat, lng: d.lng, speed: d.speed_kmh === null ? null : d.speed_kmh / 3.6, ts: d.ts, age_s: Math.max(0, Math.round((Date.now() - d.ts) / 1000)), cmd };
 });
 
 app.get('/api/admin/tracker/devices', { preHandler: [requireUser] }, async () => ({

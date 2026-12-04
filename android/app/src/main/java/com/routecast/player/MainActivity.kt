@@ -84,6 +84,7 @@ class MainActivity : Activity() {
         say("Web engine: " + webEngine())
         say("Internet: " + if (online()) "connected" else "NOT CONNECTED. Connect the TV to Wi-Fi.")
         say("TV clock: " + java.text.SimpleDateFormat("d MMM yyyy HH:mm", java.util.Locale.US).format(java.util.Date()) + "  (must be right)")
+        say("Open by itself after power-on: " + if (powerUpAllowed()) "allowed" else "NOT ALLOWED YET. TV Settings > Apps > Special app access > Display over other apps > allow Routecast.")
         directCheck()
 
         with(web.settings) {
@@ -320,16 +321,23 @@ class MainActivity : Activity() {
         caps != null && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
     } catch (_: Exception) { false }
 
-    /** Once, on first run: ask for "Display over other apps", which lets the app open itself after power-on. */
+    private fun powerUpAllowed(): Boolean = Build.VERSION.SDK_INT < Build.VERSION_CODES.Q || Settings.canDrawOverlays(this)
+
+    /** On the first three starts without it: open the TV's "Display over other apps" screen, which lets the app open itself after power-on. */
     private fun askToOpenOnPowerUp() {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q || Settings.canDrawOverlays(this)) return
+        if (powerUpAllowed()) return
         val prefs = getSharedPreferences("rc", MODE_PRIVATE)
-        if (prefs.getBoolean("asked_overlay", false)) return
-        prefs.edit().putBoolean("asked_overlay", true).apply()
+        val asked = prefs.getInt("asked_power_up", 0)
+        if (asked >= 3) return
+        prefs.edit().putInt("asked_power_up", asked + 1).apply()
         try {
             startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
         } catch (_: Exception) {
-            // This TV has no such screen; setting Routecast as the home app does the same job.
+            try {
+                startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION))
+            } catch (_: Exception) {
+                // This TV has no such screen; the status panel says where to find it, and the home-app route still works.
+            }
         }
     }
 

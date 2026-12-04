@@ -163,6 +163,24 @@ const MIGRATIONS = [
   );
   CREATE INDEX tracker_positions_imei ON tracker_positions(imei, ts);
   `,
+  // 3: songs between the ads, and sound settings. Stops are shown on screen, not announced, unless stop_announce is 1.
+  `
+  CREATE TABLE songs (
+    id INTEGER PRIMARY KEY,
+    title TEXT NOT NULL,
+    file TEXT NOT NULL,
+    mime TEXT NOT NULL,                -- audio/* plays under the ads, video/* plays full screen between ads
+    active INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+  );
+  INSERT INTO settings (key, value) VALUES
+    ('music_on','1'),
+    ('music_volume','70'),
+    ('ad_sound','1'),
+    ('ad_volume','100'),
+    ('video_song_every','4'),
+    ('stop_announce','0');
+  `,
 ];
 
 function migrate(db) {
