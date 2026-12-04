@@ -219,8 +219,15 @@ class MainActivity : Activity() {
                 override fun onContentPermissionRequest(session: GeckoSession, perm: GeckoSession.PermissionDelegate.ContentPermission): GeckoResult<Int>? =
                     GeckoResult.fromValue(GeckoSession.PermissionDelegate.ContentPermission.VALUE_ALLOW)
             }
+            // When the TV runs short of memory it can stop the web engine's page, which leaves a blank white screen.
+            // Start the page again by itself whenever that happens.
+            session.contentDelegate = object : GeckoSession.ContentDelegate {
+                override fun onCrash(session: GeckoSession) { restartPage(session, runtime) }
+                override fun onKill(session: GeckoSession) { restartPage(session, runtime) }
+            }
             session.open(runtime)
             val view = GeckoView(this)
+            view.coverUntilFirstPaint(Color.rgb(11, 21, 48))
             view.setSession(session)
             web.stopLoading()
             root.removeView(web)
@@ -234,6 +241,21 @@ class MainActivity : Activity() {
         } catch (e: Throwable) {
             say("The app's own web engine did not start: ${e.javaClass.simpleName}: ${e.message}")
         }
+    }
+
+    private fun restartPage(session: GeckoSession, runtime: GeckoRuntime) {
+        main.postDelayed({
+            if (isFinishing) return@postDelayed
+            say("The player page stopped. Starting it again.")
+            try {
+                if (!session.isOpen) session.open(runtime)
+                startedAt = System.currentTimeMillis()
+                session.loadUri(BuildConfig.PLAYER_URL)
+            } catch (e: Throwable) {
+                say("Could not restart the page (${e.javaClass.simpleName}). Reopening the app screen.")
+                recreate()
+            }
+        }, 2_000)
     }
 
     private val ownWatchdog = object : Runnable {
