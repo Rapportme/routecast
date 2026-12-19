@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Routecast · Tools</title>
+<link rel="icon" href="/icon.png">
+<link rel="stylesheet" href="/assets/rc.css">
+
+</head>
+<body>
+<main>
+  <header>
+    <a href="/tools/"><img src="/logo-navy.png" alt="Routecast tools"></a>
+    <button class="small hide noprint" id="logout" type="button">Log out</button>
+  </header>
+  <section id="loginView" class="card hide">
+    <h1>Tools</h1>
+    <div>Log in with your Routecast dashboard account.</div>
+    <form id="loginForm" style="display:flex;flex-direction:column;gap:12px">
+      <label>Email<input id="email" type="email" autocomplete="username" required></label>
+      <label>Password<input id="password" type="password" autocomplete="current-password" required></label>
+      <button class="blue" type="submit">Log in</button>
+      <div class="msg bad" id="loginMsg" role="alert"></div>
+    </form>
+  </section>
+
+  <div id="appView" class="hide" style="display:flex;flex-direction:column;gap:16px">
+    <h1>Routecast tools</h1>
+    <nav class="grid" style="grid-template-columns:repeat(auto-fit,minmax(240px,1fr))">
+      <a class="card" href="/" style="text-decoration:none;color:#fff"><h2>Dashboard</h2><span class="dim">Buses, routes, advertisers, bookings, screens</span></a>
+      <a class="card" href="/reports/" style="text-decoration:none;color:#fff"><h2>Reports</h2><span class="dim">Daily summary and advertiser proof of play</span></a>
+      <a class="card" href="/owners/" style="text-decoration:none;color:#fff"><h2>Owners and rent</h2><span class="dim">Owner logins, bus Wi-Fi, rent payments</span></a>
+      <a class="card" href="/passengers/" style="text-decoration:none;color:#fff"><h2>Wi-Fi sign-ups</h2><span class="dim">Passengers who joined bus Wi-Fi</span></a>
+      <a class="card" href="/sound/" style="text-decoration:none;color:#fff"><h2>Songs and sound</h2><span class="dim">Music, ad sound, sound test</span></a>
+      <a class="card" href="/tracker/" style="text-decoration:none;color:#fff"><h2>Bus trackers</h2><span class="dim">Link GPS trackers, make stops from a trip</span></a>
+      <a class="card" href="/capture/" style="text-decoration:none;color:#fff"><h2>Capture stops</h2><span class="dim">Save stops from your phone's GPS</span></a>
+      <a class="card" href="/track/" style="text-decoration:none;color:#fff"><h2>Live tracking (public)</h2><span class="dim">What passengers see</span></a>
+      <a class="card" href="/owner/" style="text-decoration:none;color:#fff"><h2>Owner portal (public)</h2><span class="dim">What bus owners see</span></a>
+    </nav>
+  </div>
+</main>
+<script src="/assets/rc-admin.js"></script>
+<script>RC.boot(() => {});</script>
+</body>
+</html>

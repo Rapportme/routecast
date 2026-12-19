@@ -1,0 +1,53 @@
+/* Shared look for the Routecast tool pages (owner portal, reports, tracking, Wi-Fi). */
+@font-face{font-family:"Space Grotesk";font-weight:400;src:url(/fonts/SG-400.ttf)}
+@font-face{font-family:"Space Grotesk";font-weight:600;src:url(/fonts/SG-600.ttf)}
+@font-face{font-family:"Space Grotesk";font-weight:700;src:url(/fonts/SG-700.ttf)}
+@font-face{font-family:"IBM Plex Mono";font-weight:500;src:url(/fonts/PlexMono-500.ttf)}
+@font-face{font-family:"Noto Sans Malayalam";font-weight:400;src:url(/fonts/NSM-400.ttf)}
+:root{--navy:#0B1530;--panel:#101C3F;--line:#24345F;--blue:#2F6BFF;--lime:#C6FF3D;--slate:#8C98B8;--soft:#C9D1E6;--red:#FF8A7A;--amber:#FFD166}
+*{box-sizing:border-box}
+html,body{margin:0;background:var(--navy);color:#fff;font-family:"Space Grotesk","Noto Sans Malayalam",system-ui,sans-serif;font-size:16px;line-height:1.4}
+main{max-width:900px;margin:0 auto;padding:16px 16px 56px;display:flex;flex-direction:column;gap:16px}
+header{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap}
+header img{height:26px;display:block}
+header nav{display:flex;gap:8px;flex-wrap:wrap}
+.label{font-family:"IBM Plex Mono",monospace;font-size:12px;letter-spacing:.14em;text-transform:uppercase;color:var(--slate)}
+h1{margin:0;font-size:28px;line-height:1.1;letter-spacing:-.02em}
+h2{margin:0;font-size:20px;line-height:1.2}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:16px;display:flex;flex-direction:column;gap:12px;min-width:0}
+label{display:flex;flex-direction:column;gap:6px;font-size:14px;color:var(--soft)}
+label.inline{flex-direction:row;align-items:center;gap:10px}
+input,select,textarea{width:100%;min-height:48px;padding:10px 12px;border-radius:8px;border:1px solid var(--line);background:#060D21;color:#fff;font:inherit;font-size:17px}
+input[type=checkbox]{width:24px;min-height:24px;height:24px;flex:none;accent-color:var(--lime)}
+textarea{min-height:120px;font-family:"IBM Plex Mono",monospace;font-size:14px}
+input:focus,select:focus,textarea:focus,button:focus-visible,a:focus-visible{outline:2px solid var(--blue);outline-offset:2px}
+button,a.btn{min-height:48px;padding:10px 16px;border-radius:8px;border:1px solid var(--line);background:transparent;color:#fff;font:inherit;font-weight:600;cursor:pointer;display:inline-flex;align-items:center;justify-content:center;text-decoration:none;gap:8px}
+button.primary,a.primary{background:var(--lime);border-color:var(--lime);color:var(--navy)}
+button.blue{background:var(--blue);border-color:var(--blue)}
+button.small,a.small{min-height:44px;padding:6px 12px;font-size:14px;font-weight:400}
+button:disabled{opacity:.45;cursor:not-allowed}
+.row{display:flex;gap:10px;flex-wrap:wrap}
+.row>*{flex:1 1 160px;min-width:0}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px}
+.stat{background:#060D21;border:1px solid var(--line);border-radius:10px;padding:12px}
+.stat b{display:block;font-size:30px;line-height:1.1;letter-spacing:-.02em}
+.stat span{font-size:13px;color:var(--soft)}
+.ok{color:var(--lime)}.warn{color:var(--amber)}.bad{color:var(--red)}.dim{color:var(--slate)}
+.msg{min-height:22px;font-size:15px}
+.pill{display:inline-block;font-family:"IBM Plex Mono",monospace;font-size:12px;padding:3px 9px;border-radius:99px;border:1px solid var(--line);white-space:nowrap}
+.pill.ok{border-color:#5d7a1d}.pill.bad{border-color:#7a3a33}.pill.warn{border-color:#7a6420}
+table{width:100%;border-collapse:collapse}
+td,th{padding:10px 8px;border-top:1px solid var(--line);text-align:left;vertical-align:top}
+th{font-family:"IBM Plex Mono",monospace;font-size:12px;letter-spacing:.12em;text-transform:uppercase;color:var(--slate);font-weight:500;border-top:0}
+td.n,th.n{text-align:right;font-family:"IBM Plex Mono",monospace}
+.scroll{overflow-x:auto}
+.map{height:320px;border-radius:8px;border:1px solid var(--line);background:#060D21}
+.bars{display:flex;align-items:flex-end;gap:6px;height:90px}
+.bars div{flex:1;background:var(--blue);border-radius:4px 4px 0 0;min-height:2px;position:relative}
+.bars div span{position:absolute;bottom:-20px;left:0;right:0;text-align:center;font-size:11px;color:var(--slate);font-family:"IBM Plex Mono",monospace}
+.hide{display:none!important}
+a{color:#9DB8FF}
+@media print{
+  body,html{background:#fff;color:#0B1530}
+  .noprint{display:none!important}
+}

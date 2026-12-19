@@ -74,6 +74,13 @@ TNT_POLL_SECONDS=3
 ENV
 fi
 
+if ! grep -q '^SUMMARY_TO=' "$ENVF"; then
+  cat >> "$ENVF" <<ENV
+# Daily summary email at 9 pm (needs SMTP_USER and SMTP_PASS above). Comma-separated addresses; empty = off.
+SUMMARY_TO=
+ENV
+fi
+
 say "Service"
 cat > /etc/systemd/system/routecast.service <<UNIT
 [Unit]

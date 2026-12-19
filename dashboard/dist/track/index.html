@@ -1,0 +1,108 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Routecast · Live bus tracking</title>
+<link rel="icon" href="/icon.png">
+<link rel="stylesheet" href="/assets/rc.css">
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css">
+</head>
+<body>
+<main style="max-width:720px">
+  <header><img src="/logo-navy.png" alt="Routecast"><span class="label">Live bus tracking</span></header>
+  <h1>Where's my bus?</h1>
+  <section class="card">
+    <div class="row">
+      <label>Route<select id="route"><option value="">Loading…</option></select></label>
+      <label>Your stop<select id="stop" disabled><option value="">Pick a route first</option></select></label>
+    </div>
+  </section>
+  <section class="card" id="comingCard" aria-live="polite">
+    <div class="label">Coming to your stop</div>
+    <div id="coming" class="dim">Pick your route and stop.</div>
+  </section>
+  <section class="card">
+    <div id="map" class="map" style="height:380px"></div>
+    <div class="dim" style="font-size:13px" id="foot">Times are estimates from the bus's GPS and change with traffic.</div>
+  </section>
+</main>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
+<script>
+(() => {
+  const $ = (id) => document.getElementById(id);
+  const el = (tag, props = {}, ...kids) => { const n = Object.assign(document.createElement(tag), props); n.append(...kids.filter((k) => k != null)); return n; };
+  const store = { get: (k) => { try { return localStorage.getItem(k); } catch { return null; } }, set: (k, v) => { try { localStorage.setItem(k, v); } catch {} } };
+  let data = null, timer = null, map = null, layer = null, fitted = false;
+  if (window.L) {
+    map = L.map('map').setView([9.98, 76.30], 12);
+    L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 19, attribution: '© OpenStreetMap' }).addTo(map);
+    layer = L.layerGroup().addTo(map);
+  }
+  const ago = (s) => s < 60 ? 'just now' : `${Math.round(s / 60)} min ago`;
+
+  async function loadRoutes() {
+    const routes = await fetch('/api/public/routes').then((r) => r.json());
+    $('route').innerHTML = '';
+    $('route').append(el('option', { value: '', textContent: routes.length ? 'Choose a route' : 'No routes yet' }),
+      ...routes.filter((r) => r.stops > 1).map((r) => el('option', { value: r.id, textContent: `${r.code} · ${r.name}${r.live ? ` (${r.live} live)` : ''}` })));
+    const saved = store.get('rc_track_route');
+    if (saved && [...$('route').options].some((o) => o.value === saved)) { $('route').value = saved; await loadRoute(true); }
+  }
+  $('route').onchange = () => { store.set('rc_track_route', $('route').value); fitted = false; loadRoute(true); };
+  $('stop').onchange = () => { store.set('rc_track_stop', $('stop').value); render(); };
+
+  async function loadRoute(newRoute) {
+    clearTimeout(timer);
+    const id = $('route').value;
+    if (!id) { data = null; render(); return; }
+    try { data = await fetch('/api/public/routes/' + id).then((r) => r.ok ? r.json() : Promise.reject()); }
+    catch { $('coming').textContent = 'Could not load the route. Check your connection.'; }
+    if (newRoute && data) {
+      const keep = store.get('rc_track_stop');
+      $('stop').disabled = false; $('stop').innerHTML = '';
+      $('stop').append(el('option', { value: '', textContent: 'Choose your stop' }), ...data.stops.map((s) => el('option', { value: s.id, textContent: s.name_en + (s.name_ml ? ' · ' + s.name_ml : '') })));
+      if (keep && data.stops.some((s) => String(s.id) === keep)) $('stop').value = keep;
+    }
+    render();
+    timer = setTimeout(() => loadRoute(false), 10000);
+  }
+
+  function render() {
+    if (!data) { $('coming').textContent = 'Pick your route and stop.'; $('coming').className = 'dim'; if (layer) layer.clearLayers(); return; }
+    const stop = data.stops.find((s) => String(s.id) === $('stop').value);
+    const nearName = (km) => data.stops.reduce((a, s) => (Math.abs(s.km - km) < Math.abs(a.km - km) ? s : a), data.stops[0]).name_en;
+    const list = data.buses.map((b) => {
+      let eta = null, coming = false, dist = null;
+      if (stop && b.km != null) {
+        dist = Math.abs(stop.km - b.km) * 1.3;           // roads are longer than a straight line
+        coming = b.dir === 0 || (stop.km - b.km) * b.dir > -0.1;
+        const v = b.speed_kmh && b.speed_kmh > 8 ? Math.max(b.speed_kmh * 0.7, 14) : 18; // average with stops
+        eta = Math.max(1, Math.round((dist / v) * 60));
+      }
+      return { ...b, eta, coming, dist };
+    });
+    $('coming').innerHTML = ''; $('coming').className = '';
+    if (!data.buses.length) $('coming').append(el('div', { className: 'dim', textContent: 'No bus on this route is sending its location right now.' }));
+    else if (!stop) $('coming').append(el('div', { className: 'dim', textContent: `${data.buses.length} bus${data.buses.length > 1 ? 'es' : ''} live. Choose your stop to see when one reaches it.` }));
+    else {
+      const coming = list.filter((b) => b.coming).sort((a, b) => a.eta - b.eta);
+      if (!coming.length) $('coming').append(el('div', { className: 'dim', textContent: 'No bus is heading to your stop right now.' }));
+      for (const b of coming) $('coming').append(el('div', { style: 'display:flex;justify-content:space-between;gap:12px;align-items:center;padding:10px 0;border-top:1px solid var(--line)' },
+        el('div', {}, el('b', { textContent: b.name }), el('div', { className: 'dim', style: 'font-size:14px', textContent: `Near ${b.km != null ? nearName(b.km) : '—'} · ${b.dir === 0 ? 'direction not known yet · ' : ''}updated ${ago(b.age_s)}` })),
+        el('div', { style: 'text-align:right' }, el('b', { style: 'font-size:28px', className: 'ok', textContent: b.dist < 0.25 ? 'Here' : `${b.eta} min` }), el('div', { className: 'dim', style: 'font-size:13px', textContent: b.dist < 0.25 ? '' : `${b.dist.toFixed(1)} km` }))));
+    }
+    if (!layer) return;
+    layer.clearLayers();
+    const pts = data.stops.map((s) => [s.lat, s.lng]);
+    L.polyline(pts, { color: '#2F6BFF', weight: 5, opacity: 0.8 }).addTo(layer);
+    for (const s of data.stops) L.circleMarker([s.lat, s.lng], { radius: stop && s.id === stop.id ? 9 : 5, color: '#0B1530', weight: 2, fillColor: stop && s.id === stop.id ? '#C6FF3D' : '#fff', fillOpacity: 1 }).bindTooltip(s.name_en).addTo(layer);
+    for (const b of list) L.circleMarker([b.lat, b.lng], { radius: 11, color: '#0B1530', weight: 3, fillColor: '#FFD166', fillOpacity: 1 }).bindTooltip(b.name, { permanent: true, direction: 'top', offset: [0, -10] }).addTo(layer);
+    if (!fitted && pts.length) { map.fitBounds(L.latLngBounds(pts).pad(0.1)); fitted = true; }
+  }
+  document.addEventListener('visibilitychange', () => { if (!document.hidden && $('route').value) loadRoute(false); });
+  loadRoutes().catch(() => { $('route').innerHTML = '<option value="">Could not load routes</option>'; });
+})();
+</script>
+</body>
+</html>

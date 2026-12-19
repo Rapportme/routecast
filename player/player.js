@@ -511,8 +511,16 @@
     const fill = house.length ? house : [{ tier: 'house', mode: 'full', builtin: true }];
     const houseCount = Math.max(1, 6 - out.length);
     for (let k = 0; k < houseCount; k++) out.splice(Math.round(((k + 1) * out.length) / (houseCount + 1)), 0, fill[k % fill.length]);
+    // Free Wi-Fi slide: after every N items, when this bus has Wi-Fi set up.
+    const wifi = cfg?.wifi;
+    let wifiCount = 0;
+    if (wifi?.ssid && typeof qrcode === 'function') {
+      const every = Math.max(2, Number(wifi.every) || 6);
+      for (let k = every; k <= out.length; k += every + 1) { out.splice(k, 0, { tier: 'house', kind: 'wifi', mode: 'full', builtin: true }); wifiCount++; }
+      if (!wifiCount) { out.push({ tier: 'house', kind: 'wifi', mode: 'full', builtin: true }); wifiCount = 1; }
+    }
     loop = out; li = 0;
-    diag.loop = `${prem.length}P ${std.length}S ${houseCount}H`;
+    diag.loop = `${prem.length}P ${std.length}S ${houseCount}H ${wifiCount}W`;
   }
 
   const videoSongs = () => (setting('music_on', 1) ? (cfg?.songs || []).filter((x) => x.mime.startsWith('video')) : []);
@@ -543,7 +551,11 @@
       slot.innerHTML = '';
       const cap = Math.max(5, setting('max_ad_seconds', 30)); // no ad slot runs longer than this
       let secs = Math.min(cap, it.creative?.duration_s || cfg?.settings?.default_image_seconds || 15);
-      if (it.builtin || !it.creative) {
+      if (it.kind === 'wifi') {
+        slot.innerHTML = wifiHtml();
+        secs = 15;
+        music.unblock('ad');
+      } else if (it.builtin || !it.creative) {
         slot.innerHTML = houseHtml(it.mode);
         secs = 12;
         music.unblock('ad');
@@ -626,6 +638,30 @@
       <div class="h">Thousands of eyes.<br>Every single day.</div>
       <div class="p">Advertise on ${escapeHtml(route)}.</div>
       <div class="c">${escapeHtml(contact)}</div></div>`;
+  }
+  // QR codes as SVG, drawn on the screen with no network needed.
+  function qrSvg(text) {
+    const q = qrcode(0, 'M');
+    q.addData(text);
+    q.make();
+    return q.createSvgTag({ cellSize: 8, margin: 2, scalable: true });
+  }
+  const wifiEsc = (v) => String(v).replace(/([\\;,:"])/g, '\\$1');
+  function wifiHtml() {
+    const w = cfg.wifi;
+    const join = w.password ? `WIFI:T:WPA;S:${wifiEsc(w.ssid)};P:${wifiEsc(w.password)};;` : `WIFI:T:nopass;S:${wifiEsc(w.ssid)};;`;
+    return `<div class="wifi">
+      <div class="wl">
+        <div class="eb">FREE WI-FI ON THIS BUS</div>
+        <div class="h">Scan to connect.</div>
+        <div class="p">Point your phone camera at the code, then sign up with your name and number.</div>
+        <div class="p ml">സൗജന്യ വൈഫൈ — ക്യാമറ കൊണ്ട് സ്കാൻ ചെയ്യൂ</div>
+        <div class="net">Network <b>${escapeHtml(w.ssid)}</b></div>
+      </div>
+      <div class="codes">
+        <figure><div class="qr">${qrSvg(join)}</div><figcaption>1 · Join Wi-Fi</figcaption></figure>
+        <figure><div class="qr">${qrSvg(w.signup_url)}</div><figcaption>2 · Sign up</figcaption></figure>
+      </div></div>`;
   }
   const escapeHtml = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 

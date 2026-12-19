@@ -29,6 +29,8 @@ const HOST = env.HOST || '127.0.0.1';
 const ALLOWED_ORIGINS = (env.ALLOWED_ORIGINS || 'https://routecast.in,https://www.routecast.in')
   .split(',').map((s) => s.trim()).filter(Boolean);
 const NOTIFY_EMAIL = env.NOTIFY_EMAIL || 'hello@routecast.in';
+const PUBLIC_APP_URL = (env.PUBLIC_APP_URL || 'https://app.routecast.in').replace(/\/$/, '');
+const SUMMARY_TO = (env.SUMMARY_TO || '').trim();   // comma-separated; the daily summary email goes here
 const TZ = 'Asia/Kolkata';
 
 fs.mkdirSync(MEDIA_DIR, { recursive: true });
@@ -54,6 +56,13 @@ const mailer = env.SMTP_HOST
 
 // ---------- helpers ----------
 const todayIST = () => new Intl.DateTimeFormat('en-CA', { timeZone: TZ }).format(new Date()); // YYYY-MM-DD
+// Indian mobile numbers are stored as +91 and ten digits, so the owner can log in typing it any way.
+function normPhone(v) {
+  let d = String(v || '').replace(/\D/g, '');
+  if (d.length === 12 && d.startsWith('91')) d = d.slice(2);
+  if (d.length === 11 && d.startsWith('0')) d = d.slice(1);
+  return /^[6-9]\d{9}$/.test(d) ? '+91' + d : null;
+}
 const isDate = (s) => typeof s === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(s);
 const newKey = () => 'rc_' + crypto.randomBytes(18).toString('base64url');
 const one = (sql, ...a) => db.prepare(sql).get(...a);
@@ -153,8 +162,9 @@ const RESOURCES = {
     filters: ['route_id'], order: 'route_id, seq', roles: ['admin', 'tech'],
   },
   buses: {
-    table: 'buses', fields: ['reg_no', 'name', 'route_id', 'owner_name', 'owner_phone', 'status', 'notes', 'tracker_imei'],
-    filters: ['route_id', 'status'], order: 'reg_no', roles: ['admin', 'tech', 'sales'],
+    table: 'buses', fields: ['reg_no', 'name', 'route_id', 'owner_name', 'owner_phone', 'status', 'notes', 'tracker_imei',
+      'owner_id', 'rent_month', 'live_date', 'wifi_ssid', 'wifi_password'],
+    filters: ['route_id', 'status', 'owner_id'], order: 'reg_no', roles: ['admin', 'tech', 'sales'],
   },
   screens: { table: 'screens', fields: ['bus_id', 'label'], filters: ['bus_id'], order: 'label', roles: ['admin', 'tech'] },
   advertisers: {
@@ -173,6 +183,12 @@ const RESOURCES = {
     roles: ['admin', 'sales'],
   },
   songs: { table: 'songs', fields: ['title', 'active'], order: 'id', roles: ['admin', 'sales', 'tech'] },
+  owners: { table: 'owners', fields: ['name', 'phone', 'email'], order: 'name', roles: ['admin', 'sales'] },
+  rent_payments: {
+    table: 'rent_payments', fields: ['bus_id', 'month', 'amount', 'paid_on', 'reference', 'notes'],
+    filters: ['bus_id'], order: 'month DESC, id DESC', roles: ['admin'],
+  },
+  wifi_signups: { table: 'wifi_signups', fields: [], filters: ['bus_id', 'route_id'], order: 'id DESC', roles: ['admin', 'sales'] },
   enquiries: { table: 'enquiries', fields: ['status'], filters: ['status', 'kind'], order: 'id DESC', roles: ['admin', 'sales'] },
 };
 
@@ -240,6 +256,7 @@ for (const [name, r] of Object.entries(RESOURCES)) {
 function decorate(name, rows) {
   if (name === 'creatives' || name === 'songs') return rows.map((r) => ({ ...r, url: mediaUrl(r.file) }));
   if (name === 'stops') return rows.map((r) => ({ ...r, audio_url: mediaUrl(r.audio_file) }));
+  if (name === 'owners') return rows.map(({ password_hash, ...r }) => ({ ...r, has_password: Boolean(password_hash) }));
   if (name === 'screens') {
     const now = Date.now();
     return rows.map((r) => ({
@@ -267,6 +284,26 @@ function validate(name, d, existing) {
   }
   if (name === 'buses') { need('reg_no', 'Registration number'); if (d.reg_no) d.reg_no = String(d.reg_no).toUpperCase().replace(/\s+/g, ' ').trim(); }
   if (name === 'advertisers') need('name', 'Advertiser name');
+  if (name === 'buses') {
+    if (d.live_date !== undefined && d.live_date !== null && !isDate(d.live_date)) throw httpError(400, 'Go-live date must be YYYY-MM-DD');
+    if (d.rent_month !== undefined) d.rent_month = Math.max(0, Math.round(Number(d.rent_month) || 0));
+    if (d.owner_id && !one('SELECT id FROM owners WHERE id = ?', d.owner_id)) throw httpError(400, 'Owner not found');
+  }
+  if (name === 'owners') {
+    need('name', 'Owner name'); need('phone', 'Phone number');
+    if (d.phone !== undefined) {
+      d.phone = normPhone(d.phone);
+      if (!d.phone) throw httpError(400, 'Give a 10-digit mobile number');
+      const dup = one('SELECT id FROM owners WHERE phone = ?', d.phone);
+      if (dup && dup.id !== existing?.id) throw httpError(409, 'Another owner already has that number');
+    }
+  }
+  if (name === 'rent_payments') {
+    need('bus_id', 'Bus'); need('month', 'Month'); need('amount', 'Amount'); need('paid_on', 'Paid on');
+    if (!/^\d{4}-\d{2}$/.test(String(m.month))) throw httpError(400, 'Month must be YYYY-MM');
+    if (!isDate(m.paid_on)) throw httpError(400, 'Paid on must be YYYY-MM-DD');
+    if (!existing && one('SELECT id FROM rent_payments WHERE bus_id = ? AND month = ?', m.bus_id, m.month)) throw httpError(409, 'Rent for that month is already recorded');
+  }
   if (name === 'bookings') {
     need('advertiser_id', 'Advertiser'); need('tier', 'Tier'); need('start_date', 'Start date'); need('end_date', 'End date');
     if (!isDate(m.start_date) || !isDate(m.end_date)) throw httpError(400, 'Dates must be YYYY-MM-DD');
@@ -519,7 +556,15 @@ app.get('/api/admin/reports/plays', { preHandler: [requireUser] }, async (req) =
       nearShop = { radius_m: radius, plays: pts.filter((p) => haversineM(adv.lat, adv.lng, p.lat, p.lng) <= radius).length };
     }
   }
-  return { total: total.n, seconds: Math.round(total.secs), by_day: byDay, by_bus: byBus, points, near_shop: nearShop };
+  const byRoute = all(`SELECT r.code, r.name, COUNT(*) n FROM play_logs p LEFT JOIN buses b ON b.id = p.bus_id LEFT JOIN routes r ON r.id = b.route_id ${where} GROUP BY r.id ORDER BY n DESC`, ...args);
+  const byCreative = all(`SELECT c.title, COUNT(*) n, COALESCE(SUM(p.duration_s),0) secs FROM play_logs p LEFT JOIN creatives c ON c.id = p.creative_id ${where} GROUP BY p.creative_id ORDER BY n DESC`, ...args);
+  const advertiser = req.query.advertiser_id ? one('SELECT id, name, contact_name, phone, business_type FROM advertisers WHERE id = ?', req.query.advertiser_id) : null;
+  const bookings = req.query.advertiser_id
+    ? all(`SELECT bk.id, bk.tier, bk.start_date, bk.end_date, bk.price_month, bk.status, b.reg_no, r.code route_code, c.title creative
+        FROM bookings bk LEFT JOIN buses b ON b.id = bk.bus_id LEFT JOIN routes r ON r.id = bk.route_id LEFT JOIN creatives c ON c.id = bk.creative_id
+        WHERE bk.advertiser_id = ? ORDER BY bk.start_date DESC`, req.query.advertiser_id)
+    : [];
+  return { total: total.n, seconds: Math.round(total.secs), by_day: byDay, by_bus: byBus, by_route: byRoute, by_creative: byCreative, points, near_shop: nearShop, advertiser, bookings };
 });
 
 app.get('/api/admin/reports/plays.csv', { preHandler: [requireUser] }, async (req, reply) => {
@@ -579,6 +624,9 @@ function playerConfig(screen) {
     route: route ? { id: route.id, code: route.code, name: route.name } : null,
     stops: stops.map((x) => ({ id: x.id, seq: x.seq, name_en: x.name_en, name_ml: x.name_ml, lat: x.lat, lng: x.lng, radius_m: x.radius_m, audio_url: x.audio_url })),
     items, sponsors, house, songs,
+    wifi: bus?.wifi_ssid && Number(s.wifi_on ?? 1)
+      ? { ssid: bus.wifi_ssid, password: bus.wifi_password || '', every: Number(s.wifi_every || 6), signup_url: `${PUBLIC_APP_URL}/wifi/?b=${bus.id}` }
+      : null,
     settings: {
       arrive_radius_m: Number(s.arrive_radius_m), arrive_seconds: Number(s.arrive_seconds),
       default_image_seconds: Number(s.default_image_seconds),
@@ -747,6 +795,260 @@ app.get('/api/admin/tracker/halts', { preHandler: [requireUser] }, async (req) =
   close();
   return { points: pts.length, halts };
 });
+
+
+// ---------- bus owners ----------
+async function signOwnerToken(o) {
+  return new SignJWT({ oid: o.id, kind: 'owner' }).setProtectedHeader({ alg: 'HS256' }).setIssuedAt().setExpirationTime('30d').sign(JWT_KEY);
+}
+async function requireOwner(req) {
+  const h = req.headers.authorization || '';
+  const token = h.startsWith('Bearer ') ? h.slice(7) : null;
+  if (!token) throw httpError(401, 'Please log in');
+  try {
+    const { payload } = await jwtVerify(token, JWT_KEY);
+    if (payload.kind !== 'owner' || !payload.oid) throw new Error('not an owner');
+    const o = one('SELECT id, name, phone, email FROM owners WHERE id = ?', payload.oid);
+    if (!o) throw new Error('gone');
+    req.owner = o;
+  } catch {
+    throw httpError(401, 'Session expired, please log in again');
+  }
+}
+
+app.post('/api/admin/owners/:id/password', { preHandler: [requireUser, requireRole('admin', 'sales')] }, async (req) => {
+  const pw = String(req.body?.password || '');
+  if (pw.length < 8) throw httpError(400, 'Password needs at least 8 characters');
+  const r = run('UPDATE owners SET password_hash = ? WHERE id = ?', bcrypt.hashSync(pw, 10), req.params.id);
+  if (!r.changes) throw httpError(404, 'Owner not found');
+  return { ok: true };
+});
+
+app.get('/api/admin/rent', { preHandler: [requireUser, requireRole('admin')] }, async () => {
+  const today = todayIST();
+  return all("SELECT b.*, o.name owner_name2 FROM buses b LEFT JOIN owners o ON o.id = b.owner_id ORDER BY b.reg_no")
+    .map((b) => ({ id: b.id, reg_no: b.reg_no, owner: b.owner_name2 || b.owner_name || null, rent_month: b.rent_month, live_date: b.live_date, ...rentFor(b, today) }));
+});
+
+app.post('/api/owner/login', { config: { rateLimit: { max: 10, timeWindow: '1 minute' } } }, async (req) => {
+  const phone = normPhone(req.body?.phone);
+  const o = phone ? one('SELECT * FROM owners WHERE phone = ?', phone) : null;
+  if (!o || !o.password_hash || !bcrypt.compareSync(String(req.body?.password || ''), o.password_hash)) {
+    throw httpError(401, 'Wrong phone number or password');
+  }
+  return { token: await signOwnerToken(o), owner: { name: o.name, phone: o.phone } };
+});
+
+app.post('/api/owner/password', { preHandler: [requireOwner] }, async (req) => {
+  const o = one('SELECT * FROM owners WHERE id = ?', req.owner.id);
+  if (!bcrypt.compareSync(String(req.body?.current || ''), o.password_hash || '')) throw httpError(400, 'Current password is wrong');
+  if (String(req.body?.password || '').length < 8) throw httpError(400, 'New password needs at least 8 characters');
+  run('UPDATE owners SET password_hash = ? WHERE id = ?', bcrypt.hashSync(String(req.body.password), 10), o.id);
+  return { ok: true };
+});
+
+const IST_DAY = "date(played_at, '+5 hours', '+30 minutes')";
+function monthsBetween(fromYm, toYm) {
+  const out = [];
+  let [y, m] = fromYm.split('-').map(Number);
+  const [ty, tm] = toYm.split('-').map(Number);
+  while (y < ty || (y === ty && m <= tm)) { out.push(`${y}-${String(m).padStart(2, '0')}`); m++; if (m > 12) { m = 1; y++; } }
+  return out;
+}
+function rentFor(bus, today) {
+  if (!bus.live_date) return { months: [], due: 0 };
+  const pays = new Map(all('SELECT * FROM rent_payments WHERE bus_id = ?', bus.id).map((p) => [p.month, p]));
+  const thisMonth = today.slice(0, 7);
+  // Rent for a month is paid in the following month, so the current month is shown as "running".
+  const months = monthsBetween(bus.live_date.slice(0, 7), thisMonth).reverse().map((ym) => {
+    const p = pays.get(ym);
+    let amount = bus.rent_month;
+    if (ym === bus.live_date.slice(0, 7)) {
+      const [y, m] = ym.split('-').map(Number), days = new Date(y, m, 0).getDate();
+      amount = Math.round((bus.rent_month * (days - Number(bus.live_date.slice(8)) + 1)) / days);
+    }
+    return {
+      month: ym, amount, status: p ? 'paid' : ym === thisMonth ? 'running' : 'due',
+      paid_on: p?.paid_on || null, paid_amount: p?.amount ?? null, reference: p?.reference || null,
+    };
+  });
+  return { months, due: months.filter((x) => x.status === 'due').reduce((a, x) => a + x.amount, 0) };
+}
+function liveSpot(bus, screens) {
+  const d = bus.tracker_imei ? tracker.latest.get(String(bus.tracker_imei)) : null;
+  if (d) return { lat: d.lat, lng: d.lng, speed_kmh: d.speed_kmh, age_s: Math.max(0, Math.round((Date.now() - d.ts) / 1000)), source: 'tracker' };
+  const sc = screens.find((x) => x.last_lat !== null && x.last_seen);
+  if (sc) return { lat: sc.last_lat, lng: sc.last_lng, speed_kmh: sc.last_speed === null ? null : sc.last_speed * 3.6, age_s: Math.max(0, Math.round((Date.now() - Date.parse(sc.last_seen + 'Z')) / 1000)), source: 'screen' };
+  return null;
+}
+
+app.get('/api/owner/me', { preHandler: [requireOwner] }, async (req) => {
+  const today = todayIST();
+  const monthStart = today.slice(0, 8) + '01';
+  const week = new Intl.DateTimeFormat('en-CA', { timeZone: TZ }).format(new Date(Date.now() - 6 * 86400000));
+  const buses = all('SELECT b.*, r.code route_code, r.name route_name FROM buses b LEFT JOIN routes r ON r.id = b.route_id WHERE b.owner_id = ? ORDER BY b.reg_no', req.owner.id)
+    .map((b) => {
+      const screens = decorate('screens', all('SELECT * FROM screens WHERE bus_id = ? ORDER BY label', b.id));
+      const count = (from) => one(`SELECT COUNT(*) n FROM play_logs WHERE bus_id = ? AND ${IST_DAY} >= ?`, b.id, from).n;
+      const days = all(`SELECT ${IST_DAY} day, COUNT(*) n FROM play_logs WHERE bus_id = ? AND ${IST_DAY} >= ? GROUP BY day ORDER BY day`, b.id, week);
+      const ads = all(`SELECT COALESCE(a.name, 'Routecast') name, COUNT(*) n FROM play_logs p LEFT JOIN advertisers a ON a.id = p.advertiser_id
+        WHERE p.bus_id = ? AND date(p.played_at, '+5 hours', '+30 minutes') >= ? GROUP BY p.advertiser_id ORDER BY n DESC LIMIT 12`, b.id, monthStart);
+      return {
+        id: b.id, reg_no: b.reg_no, name: b.name, route: b.route_code ? `${b.route_code} · ${b.route_name}` : null,
+        live_date: b.live_date, rent_month: b.rent_month,
+        screens: screens.map((x) => ({ label: x.label, online: x.online, last_seen: x.last_seen ? x.last_seen.replace(' ', 'T') + 'Z' : null })),
+        plays: { today: count(today), week: count(week), month: count(monthStart), by_day: days },
+        ads_month: ads,
+        rent: rentFor(b, today),
+        location: liveSpot(b, screens),
+      };
+    });
+  return { owner: { name: req.owner.name, phone: req.owner.phone }, today, buses };
+});
+
+// ---------- free Wi-Fi sign-up (public) ----------
+app.get('/api/public/wifi-info', async (req) => {
+  const b = one('SELECT b.id, b.name, b.reg_no, r.code, r.name route_name FROM buses b LEFT JOIN routes r ON r.id = b.route_id WHERE b.id = ?', Number(req.query.b) || -1);
+  return b ? { bus: b.name || b.reg_no, route: b.code ? `${b.code} · ${b.route_name}` : null } : { bus: null, route: null };
+});
+
+app.post('/api/public/wifi-signup', { config: { rateLimit: { max: 6, timeWindow: '1 minute' } } }, async (req, reply) => {
+  const b = req.body || {};
+  if (b.website) return { ok: true }; // honeypot
+  const name = String(b.name || '').trim().slice(0, 80);
+  const phone = normPhone(b.phone);
+  if (!name) throw httpError(400, 'Please type your name');
+  if (!phone) throw httpError(400, 'Please type a 10-digit mobile number');
+  const bus = one('SELECT id, route_id FROM buses WHERE id = ?', Number(b.bus) || -1);
+  // One sign-up per phone per bus per day is enough.
+  const dup = one("SELECT id FROM wifi_signups WHERE phone = ? AND COALESCE(bus_id, 0) = ? AND created_at >= datetime('now', '-1 day')", phone, bus?.id ?? 0);
+  if (!dup) run('INSERT INTO wifi_signups (name, phone, bus_id, route_id, offers_ok) VALUES (?,?,?,?,?)', name, phone, bus?.id ?? null, bus?.route_id ?? null, b.offers_ok ? 1 : 0);
+  reply.code(201);
+  return { ok: true };
+});
+
+app.get('/api/admin/wifi-signups.csv', { preHandler: [requireUser, requireRole('admin', 'sales')] }, async (req, reply) => {
+  const rows = all(`SELECT w.created_at, w.name, w.phone, w.offers_ok, b.reg_no, r.code route FROM wifi_signups w
+    LEFT JOIN buses b ON b.id = w.bus_id LEFT JOIN routes r ON r.id = w.route_id ORDER BY w.id DESC`);
+  const esc = (v) => (v === null || v === undefined ? '' : /[",\n]/.test(String(v)) ? `"${String(v).replace(/"/g, '""')}"` : String(v));
+  reply.header('Content-Type', 'text/csv; charset=utf-8').header('Content-Disposition', 'attachment; filename="routecast-wifi-signups.csv"');
+  return ['signed_up_utc,name,phone,offers_ok,bus,route', ...rows.map((r) => [r.created_at, r.name, r.phone, r.offers_ok ? 'yes' : 'no', r.reg_no, r.route].map(esc).join(','))].join('\n');
+});
+
+// ---------- live bus tracking (public) ----------
+// Where along the route is a point? Projects it onto the line through the stops and answers
+// { km, off_m }: distance in km from the first stop, and how far off the line it is.
+function alongRoute(stops, lat, lng) {
+  let best = null, cum = 0;
+  for (let i = 0; i < stops.length - 1; i++) {
+    const a = stops[i], b = stops[i + 1];
+    const kx = 111320 * Math.cos((a.lat * Math.PI) / 180), ky = 110540;
+    const ax = 0, ay = 0, bx = (b.lng - a.lng) * kx, by = (b.lat - a.lat) * ky, px = (lng - a.lng) * kx, py = (lat - a.lat) * ky;
+    const len2 = bx * bx + by * by;
+    const t = len2 ? Math.max(0, Math.min(1, (px * bx + py * by) / len2)) : 0;
+    const off = Math.hypot(px - (ax + t * bx), py - (ay + t * by));
+    const seg = Math.sqrt(len2);
+    if (!best || off < best.off_m) best = { km: (cum + t * seg) / 1000, off_m: off };
+    cum += seg;
+  }
+  return best;
+}
+function routeStops(routeId) {
+  const stops = all('SELECT id, seq, name_en, name_ml, lat, lng FROM stops WHERE route_id = ? ORDER BY seq', routeId);
+  let cum = 0;
+  return stops.map((s, i) => {
+    if (i) cum += haversineM(stops[i - 1].lat, stops[i - 1].lng, s.lat, s.lng);
+    return { ...s, km: Math.round(cum) / 1000 };
+  });
+}
+function liveBuses(routeId, stops) {
+  return all("SELECT * FROM buses WHERE route_id = ? AND status = 'active' ORDER BY reg_no", routeId).map((b) => {
+    const screens = decorate('screens', all('SELECT * FROM screens WHERE bus_id = ?', b.id));
+    const spot = liveSpot(b, screens);
+    if (!spot || spot.age_s > 600) return null;
+    const here = stops.length > 1 ? alongRoute(stops, spot.lat, spot.lng) : null;
+    if (here && here.off_m > 1500) return null; // not on this route right now
+    // Direction: compare with where the tracker was a few minutes ago.
+    let dir = 0;
+    if (here && b.tracker_imei) {
+      const old = one('SELECT lat, lng FROM tracker_positions WHERE imei = ? AND ts <= ? ORDER BY ts DESC LIMIT 1',
+        String(b.tracker_imei), new Date(Date.now() - 3 * 60000).toISOString());
+      if (old) { const then = alongRoute(stops, old.lat, old.lng); if (then && Math.abs(here.km - then.km) > 0.15) dir = here.km > then.km ? 1 : -1; }
+    }
+    return { id: b.id, name: b.name || b.reg_no, reg_no: b.reg_no, lat: spot.lat, lng: spot.lng, speed_kmh: spot.speed_kmh, age_s: spot.age_s, km: here ? Math.round(here.km * 1000) / 1000 : null, dir };
+  }).filter(Boolean);
+}
+app.get('/api/public/routes', async () => all('SELECT id, code, name FROM routes ORDER BY code').map((r) => {
+  const stops = routeStops(r.id);
+  return { ...r, stops: stops.length, live: stops.length > 1 ? liveBuses(r.id, stops).length : 0 };
+}));
+app.get('/api/public/routes/:id', async (req) => {
+  const r = one('SELECT id, code, name FROM routes WHERE id = ?', req.params.id);
+  if (!r) throw httpError(404, 'Route not found');
+  const stops = routeStops(r.id);
+  return { route: r, stops, buses: liveBuses(r.id, stops), server_time: new Date().toISOString() };
+});
+
+// ---------- daily summary for the partners ----------
+function dailySummary(day) {
+  const screens = decorate('screens', all('SELECT s.*, b.reg_no FROM screens s LEFT JOIN buses b ON b.id = s.bus_id ORDER BY s.label'));
+  const istDay = (utc) => new Date(Date.parse(utc + 'Z') + 19800000).toISOString().slice(0, 10);
+  const silent = screens.filter((x) => !x.last_seen || istDay(x.last_seen) < day)
+    .map((x) => ({ label: x.label, bus: x.reg_no, last_seen: x.last_seen ? x.last_seen.replace(' ', 'T') + 'Z' : null }));
+  const plays = one(`SELECT COUNT(*) n FROM play_logs WHERE ${IST_DAY} = ?`, day).n;
+  const byBus = all(`SELECT b.reg_no, COUNT(*) n FROM play_logs p LEFT JOIN buses b ON b.id = p.bus_id WHERE date(p.played_at, '+5 hours', '+30 minutes') = ? GROUP BY p.bus_id ORDER BY n DESC`, day);
+  const byAdv = all(`SELECT COALESCE(a.name, 'Routecast house ads') name, COUNT(*) n FROM play_logs p LEFT JOIN advertisers a ON a.id = p.advertiser_id WHERE date(p.played_at, '+5 hours', '+30 minutes') = ? GROUP BY p.advertiser_id ORDER BY n DESC`, day);
+  const enquiries = all("SELECT kind, name, company, phone FROM enquiries WHERE date(created_at, '+5 hours', '+30 minutes') = ? ORDER BY id", day);
+  const wifi = one("SELECT COUNT(*) n FROM wifi_signups WHERE date(created_at, '+5 hours', '+30 minutes') = ?", day).n;
+  const active = all("SELECT * FROM bookings WHERE status = 'active' AND start_date <= ? AND end_date >= ?", day, day);
+  const revenue = active.reduce((sum, b) => sum + Number(b.price_month || 0) * Math.max(1, b.tier === 'sponsor' ? 1 : busesFor(b).length), 0);
+  const ending = all("SELECT b.end_date, a.name FROM bookings b JOIN advertisers a ON a.id = b.advertiser_id WHERE b.status = 'active' AND b.end_date >= ? AND b.end_date <= date(?, '+7 days') ORDER BY b.end_date", day, day);
+  let rentDue = 0, rentBuses = 0;
+  for (const b of all("SELECT * FROM buses WHERE status = 'active'")) { const r = rentFor(b, day); if (r.due) { rentDue += r.due; rentBuses++; } }
+  const out = {
+    day, screens: { total: screens.length, online: screens.filter((x) => x.online).length, silent },
+    plays, by_bus: byBus, by_advertiser: byAdv, enquiries, wifi_signups: wifi,
+    bookings_active: active.length, revenue_month: revenue, ending_soon: ending, rent: { due: rentDue, buses: rentBuses },
+  };
+  const inr = (n) => '₹' + Number(n).toLocaleString('en-IN');
+  const lines = [
+    `*Routecast daily summary, ${day}*`,
+    `Screens online now: ${out.screens.online}/${out.screens.total}`,
+    ...(silent.length ? [`Not heard from today: ${silent.map((x) => x.bus || x.label).join(', ')}`] : []),
+    `Ads played: ${plays}`,
+    ...byAdv.slice(0, 8).map((a) => `  • ${a.name}: ${a.n}`),
+    `New enquiries: ${enquiries.length}${enquiries.length ? ' (' + enquiries.map((e) => e.company || e.name).join(', ') + ')' : ''}`,
+    `Wi-Fi sign-ups: ${wifi}`,
+    `Active bookings: ${active.length}, ${inr(revenue)} a month`,
+    ...(ending.length ? [`Ending this week: ${ending.map((e) => `${e.name} (${e.end_date})`).join(', ')}`] : []),
+    `Owner rent due: ${rentDue ? `${inr(rentDue)} on ${rentBuses} bus${rentBuses === 1 ? '' : 'es'}` : 'none'}`,
+  ];
+  out.text = lines.join('\n');
+  return out;
+}
+app.get('/api/admin/reports/daily', { preHandler: [requireUser] }, async (req) => {
+  const s = dailySummary(isDate(req.query.date) ? req.query.date : todayIST());
+  s.email = { configured: Boolean(mailer && SUMMARY_TO), to: SUMMARY_TO || null };
+  return s;
+});
+app.post('/api/admin/reports/daily/send', { preHandler: [requireUser, requireRole('admin')] }, async (req) => {
+  if (!mailer || !SUMMARY_TO) throw httpError(400, 'Email is not set up on the server yet (SMTP_* and SUMMARY_TO in /etc/routecast.env)');
+  await sendSummary(isDate(req.body?.date) ? req.body.date : todayIST());
+  return { ok: true, to: SUMMARY_TO };
+});
+async function sendSummary(day) {
+  const s = dailySummary(day);
+  await mailer.sendMail({ from: `Routecast <${env.SMTP_USER}>`, to: SUMMARY_TO, subject: `Routecast daily summary, ${day}`, text: s.text.replace(/\*/g, '') + `\n\nFull report: ${PUBLIC_APP_URL}/reports/` });
+}
+// Sends the summary by email once a day after 9 pm IST, when email is set up.
+if (mailer && SUMMARY_TO && process.argv[2] !== 'create-admin') {
+  setInterval(async () => {
+    const now = new Date(Date.now() + 19800000), day = now.toISOString().slice(0, 10);
+    if (now.getUTCHours() < 21 || getSettings(db).summary_last_sent === day) return;
+    run("UPDATE settings SET value = ? WHERE key = 'summary_last_sent'", day);
+    try { await sendSummary(day); } catch (e) { app.log.warn({ err: e }, 'daily summary email failed'); }
+  }, 5 * 60 * 1000).unref();
+}
 
 function numOrNull(v) { const n = Number(v); return v === null || v === undefined || v === '' || Number.isNaN(n) ? null : n; }
 

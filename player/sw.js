@@ -1,6 +1,6 @@
 // Keeps the player shell on the device so a screen can start with no signal.
-const SHELL = 'rc-shell-v1';
-const FILES = ['./', 'index.html', 'player.js', 'player.css', 'logo-navy.png', 'mark-lime.png',
+const SHELL = 'rc-shell-v2';
+const FILES = ['./', 'index.html', 'player.js', 'player.css', 'qrcode.js', 'logo-navy.png', 'mark-lime.png',
   'fonts/SG-400.ttf', 'fonts/SG-500.ttf', 'fonts/SG-600.ttf', 'fonts/SG-700.ttf',
   'fonts/PlexMono-400.ttf', 'fonts/PlexMono-500.ttf', 'fonts/NSM-400.ttf', 'fonts/NSM-700.ttf'];
 

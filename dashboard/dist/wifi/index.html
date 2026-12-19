@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Routecast · Free Wi-Fi</title>
+<link rel="icon" href="/icon.png">
+<link rel="stylesheet" href="/assets/rc.css">
+
+</head>
+<body>
+<main style="max-width:520px">
+  <header><img src="/logo-navy.png" alt="Routecast"></header>
+  <section class="card" id="formCard">
+    <div class="label">Free Wi-Fi on this bus</div>
+    <h1>Get online in one step</h1>
+    <div class="dim" id="where"></div>
+    <form id="f" style="display:flex;flex-direction:column;gap:12px" novalidate>
+      <label>Your name<input id="name" autocomplete="name" maxlength="80" required></label>
+      <label>Mobile number<input id="phone" type="tel" inputmode="tel" autocomplete="tel" maxlength="16" required placeholder="98xxxxxxxx"></label>
+      <label class="inline"><input id="offers" type="checkbox"> Send me offers from shops on this route (optional)</label>
+      <input id="website" tabindex="-1" autocomplete="off" aria-hidden="true" style="position:absolute;left:-9999px;width:1px;height:1px;min-height:0">
+      <button class="primary" type="submit" id="go" style="font-size:19px;min-height:56px">Connect to Wi-Fi</button>
+      <div class="msg bad" id="msg" role="alert"></div>
+      <div class="dim" style="font-size:13px">We keep your name and number to run this Wi-Fi and, only if you tick the box, to send offers. <a href="https://routecast.in/privacy.html" target="_blank" rel="noopener">Privacy policy</a>.</div>
+      <div class="dim" style="font-size:13px" lang="ml">പേരും മൊബൈൽ നമ്പറും നൽകി സൗജന്യ വൈഫൈ ഉപയോഗിക്കൂ.</div>
+    </form>
+  </section>
+  <section class="card hide" id="doneCard">
+    <h1 class="ok">You're connected.</h1>
+    <div>Enjoy the ride. Watch the screen for the next stop.</div>
+    <a class="btn primary" id="cont" href="https://routecast.in">Continue</a>
+  </section>
+</main>
+<script>
+(() => {
+  const q = new URLSearchParams(location.search);
+  const $ = (id) => document.getElementById(id);
+  const bus = q.get('b');
+  // When the bus router sends people here as its login page, it passes where they were going.
+  const next = q.get('continue') || q.get('redirect') || q.get('url') || q.get('orig_url') || q.get('dst') || q.get('redir');
+  const safeNext = next && /^https?:\/\//i.test(next) ? next : null;
+  if (bus) fetch('/api/public/wifi-info?b=' + encodeURIComponent(bus)).then((r) => r.json()).then((d) => {
+    if (d.bus) $('where').textContent = `Bus ${d.bus}${d.route ? ' · Route ' + d.route : ''}`;
+  }).catch(() => {});
+  $('f').onsubmit = async (e) => {
+    e.preventDefault(); $('msg').textContent = ''; $('go').disabled = true;
+    try {
+      const r = await fetch('/api/public/wifi-signup', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: $('name').value, phone: $('phone').value, bus, offers_ok: $('offers').checked, website: $('website').value }) });
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(d.error || 'Could not sign up. Try again.');
+      if (safeNext) { location.href = safeNext; return; }
+      $('formCard').classList.add('hide'); $('doneCard').classList.remove('hide');
+    } catch (err) { $('msg').textContent = err.message; }
+    finally { $('go').disabled = false; }
+  };
+})();
+</script>
+</body>
+</html>

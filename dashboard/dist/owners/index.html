@@ -1,0 +1,164 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Routecast · Owners and rent</title>
+<link rel="icon" href="/icon.png">
+<link rel="stylesheet" href="/assets/rc.css">
+
+</head>
+<body>
+<main>
+  <header>
+    <a href="/tools/"><img src="/logo-navy.png" alt="Routecast tools"></a>
+    <button class="small hide noprint" id="logout" type="button">Log out</button>
+  </header>
+  <section id="loginView" class="card hide">
+    <h1>Owners and rent</h1>
+    <div>Log in with your Routecast dashboard account.</div>
+    <form id="loginForm" style="display:flex;flex-direction:column;gap:12px">
+      <label>Email<input id="email" type="email" autocomplete="username" required></label>
+      <label>Password<input id="password" type="password" autocomplete="current-password" required></label>
+      <button class="blue" type="submit">Log in</button>
+      <div class="msg bad" id="loginMsg" role="alert"></div>
+    </form>
+  </section>
+  <div id="appView" class="hide" style="display:flex;flex-direction:column;gap:16px">
+    <h1>Owners and rent</h1>
+
+    <section class="card">
+      <h2>Bus owners</h2>
+      <div class="dim">Owners log in at <a href="/owner/">app.routecast.in/owner</a> with their mobile number and the password you set here.</div>
+      <div class="scroll"><table>
+        <thead><tr><th>Owner</th><th>Buses</th><th>Login</th><th></th></tr></thead>
+        <tbody id="ownerRows"></tbody>
+      </table></div>
+      <form id="ownerForm" class="row" style="align-items:flex-end">
+        <label>Name<input id="oName" required maxlength="80"></label>
+        <label>Mobile<input id="oPhone" required inputmode="tel" maxlength="16" placeholder="98xxxxxxxx"></label>
+        <label>Email (optional)<input id="oEmail" type="email" maxlength="120"></label>
+        <button class="blue" type="submit" style="flex:0 0 auto">Add owner</button>
+      </form>
+      <div class="msg" id="ownerMsg" role="status"></div>
+    </section>
+
+    <section class="card">
+      <h2>Buses</h2>
+      <div class="dim">Pick each bus's owner, its monthly rent and the day its screen went live (rent counts from that day). Wi-Fi name and password are shown as a QR code on that bus's screen; leave them empty for no Wi-Fi slide.</div>
+      <div id="busRows" style="display:flex;flex-direction:column;gap:12px"></div>
+      <div class="msg" id="busMsg" role="status"></div>
+    </section>
+
+    <section class="card">
+      <h2>Rent</h2>
+      <div class="dim">Rent for a month is due in the following month. Mark it paid once the transfer is done; the owner sees it in their portal.</div>
+      <div id="rentRows" style="display:flex;flex-direction:column;gap:14px"></div>
+      <div class="msg" id="rentMsg" role="status"></div>
+    </section>
+  </div>
+</main>
+<script src="/assets/rc-admin.js"></script>
+<script>
+(() => {
+  const { api, $, el, say, inr } = RC;
+  let owners = [], buses = [];
+  const monthName = (ym) => new Date(ym + '-01T00:00:00').toLocaleDateString('en-IN', { month: 'long', year: 'numeric' });
+
+  async function loadOwners() {
+    owners = await api('/admin/owners');
+    buses = await api('/admin/buses');
+    $('ownerRows').innerHTML = '';
+    for (const o of owners) {
+      const mine = buses.filter((b) => b.owner_id === o.id).map((b) => b.reg_no).join(', ') || '—';
+      const pw = el('input', { type: 'password', placeholder: 'New password (8+)', autocomplete: 'new-password', style: 'min-height:44px;font-size:15px' });
+      pw.setAttribute('aria-label', 'New password for ' + o.name);
+      const setBtn = el('button', { type: 'button', className: 'small', textContent: o.has_password ? 'Change password' : 'Set password' });
+      setBtn.onclick = async () => {
+        try { await api(`/admin/owners/${o.id}/password`, { method: 'POST', body: { password: pw.value } }); pw.value = ''; say('ownerMsg', `Password set for ${o.name}. Give it to them in person or by a private message.`, 'ok'); loadOwners(); }
+        catch (e) { say('ownerMsg', e.message, 'bad'); }
+      };
+      const del = el('button', { type: 'button', className: 'small', textContent: 'Remove' });
+      del.setAttribute('aria-label', 'Remove ' + o.name);
+      del.onclick = async () => {
+        if (!del.dataset.sure) { del.dataset.sure = 1; del.textContent = 'Sure?'; setTimeout(() => { delete del.dataset.sure; del.textContent = 'Remove'; }, 4000); return; }
+        try { await api('/admin/owners/' + o.id, { method: 'DELETE' }); loadAll(); } catch (e) { say('ownerMsg', e.message, 'bad'); }
+      };
+      $('ownerRows').append(el('tr', {},
+        el('td', {}, el('b', { textContent: o.name }), el('div', { className: 'dim', textContent: o.phone + (o.email ? ' · ' + o.email : '') })),
+        el('td', { textContent: mine }),
+        el('td', {}, el('span', { className: 'pill ' + (o.has_password ? 'ok' : 'warn'), textContent: o.has_password ? 'can log in' : 'no password yet' })),
+        el('td', {}, el('div', { className: 'row', style: 'min-width:260px' }, pw, setBtn, del))));
+    }
+    if (!owners.length) $('ownerRows').append(el('tr', {}, el('td', { colSpan: 4, className: 'dim', textContent: 'No owners yet.' })));
+  }
+  $('ownerForm').onsubmit = async (e) => {
+    e.preventDefault();
+    try {
+      await api('/admin/owners', { method: 'POST', body: { name: $('oName').value.trim(), phone: $('oPhone').value, email: $('oEmail').value.trim() || null } });
+      $('ownerForm').reset(); say('ownerMsg', 'Owner added. Now set their password.', 'ok'); loadAll();
+    } catch (err) { say('ownerMsg', err.message, 'bad'); }
+  };
+
+  function renderBuses() {
+    $('busRows').innerHTML = '';
+    if (!buses.length) { $('busRows').append(el('div', { className: 'dim', textContent: 'No buses yet. Add them in the main dashboard.' })); return; }
+    for (const b of buses) {
+      const sel = el('select', {}, el('option', { value: '', textContent: '— no owner —' }), ...owners.map((o) => el('option', { value: o.id, textContent: o.name, selected: o.id === b.owner_id })));
+      const rent = el('input', { type: 'number', inputMode: 'numeric', min: 0, value: b.rent_month ?? 3000 });
+      const live = el('input', { type: 'date', value: b.live_date || '' });
+      const ssid = el('input', { value: b.wifi_ssid || '', maxLength: 32, placeholder: 'e.g. Routecast-Bus1' });
+      const wpw = el('input', { value: b.wifi_password || '', maxLength: 63, placeholder: 'empty = open network', autocomplete: 'off' });
+      const save = el('button', { type: 'button', className: 'blue', textContent: 'Save' });
+      save.onclick = async () => {
+        try {
+          await api('/admin/buses/' + b.id, { method: 'PATCH', body: { owner_id: sel.value ? Number(sel.value) : null, rent_month: Number(rent.value), live_date: live.value || null, wifi_ssid: ssid.value.trim() || null, wifi_password: wpw.value || null } });
+          say('busMsg', `${b.reg_no} saved.`, 'ok'); loadAll();
+        } catch (e) { say('busMsg', `${b.reg_no}: ${e.message}`, 'bad'); }
+      };
+      const lab = (t, n) => el('label', {}, t, n);
+      $('busRows').append(el('div', { className: 'stat', style: 'display:flex;flex-direction:column;gap:10px' },
+        el('b', { textContent: b.reg_no + (b.name ? ' · ' + b.name : ''), style: 'font-size:20px' }),
+        el('div', { className: 'row' }, lab('Owner', sel), lab('Rent a month (₹)', rent), lab('Screen live from', live)),
+        el('div', { className: 'row', style: 'align-items:flex-end' }, lab('Wi-Fi name', ssid), lab('Wi-Fi password', wpw), save)));
+    }
+  }
+
+  async function loadRent() {
+    const list = await api('/admin/rent');
+    $('rentRows').innerHTML = '';
+    for (const b of list) {
+      const box = el('div', { className: 'stat', style: 'display:flex;flex-direction:column;gap:8px' },
+        el('div', { style: 'display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap' },
+          el('b', { textContent: b.reg_no + (b.owner ? ' · ' + b.owner : ''), style: 'font-size:18px' }),
+          el('span', { className: b.due ? 'warn' : 'ok', textContent: b.live_date ? (b.due ? `${inr(b.due)} due` : 'nothing due') : 'set "Screen live from" first' })));
+      for (const m of b.months.slice(0, 6)) {
+        const line = el('div', { className: 'row', style: 'align-items:center;border-top:1px solid var(--line);padding-top:8px' },
+          el('span', { textContent: `${monthName(m.month)} · ${inr(m.amount)}` }));
+        if (m.status === 'paid') line.append(el('span', { className: 'ok', textContent: `Paid ${m.paid_on}${m.reference ? ' · ' + m.reference : ''}` }));
+        else if (m.status === 'running') line.append(el('span', { className: 'dim', textContent: 'This month, due next month' }));
+        else {
+          const day = el('input', { type: 'date', value: RC.istDate(), style: 'min-height:44px' });
+          day.setAttribute('aria-label', 'Paid on, ' + monthName(m.month));
+          const ref = el('input', { placeholder: 'UTR / reference', style: 'min-height:44px', maxLength: 60 });
+          ref.setAttribute('aria-label', 'Payment reference, ' + monthName(m.month));
+          const pay = el('button', { type: 'button', className: 'small primary', textContent: 'Mark paid' });
+          pay.onclick = async () => {
+            try { await api('/admin/rent_payments', { method: 'POST', body: { bus_id: b.id, month: m.month, amount: m.amount, paid_on: day.value, reference: ref.value.trim() || null } }); say('rentMsg', `${b.reg_no}: ${monthName(m.month)} marked paid.`, 'ok'); loadRent(); }
+            catch (e) { say('rentMsg', e.message, 'bad'); }
+          };
+          line.append(day, ref, pay);
+        }
+        box.append(line);
+      }
+      $('rentRows').append(box);
+    }
+    if (!list.length) $('rentRows').append(el('div', { className: 'dim', textContent: 'No buses yet.' }));
+  }
+
+  async function loadAll() { try { await loadOwners(); renderBuses(); await loadRent(); } catch (e) { say('ownerMsg', e.message, 'bad'); } }
+  RC.boot(loadAll);
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,147 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Routecast · Bus owner</title>
+<link rel="icon" href="/icon.png">
+<link rel="stylesheet" href="/assets/rc.css">
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css">
+</head>
+<body>
+<main>
+  <header>
+    <img src="/logo-navy.png" alt="Routecast">
+    <button class="small hide" id="logout" type="button">Log out</button>
+  </header>
+
+  <section id="loginView" class="card hide">
+    <h1>Bus owner login</h1>
+    <div>See your Routecast screen, the ads it plays and your rent.</div>
+    <form id="loginForm" style="display:flex;flex-direction:column;gap:12px">
+      <label>Mobile number<input id="phone" type="tel" inputmode="tel" autocomplete="username" required placeholder="98xxxxxxxx"></label>
+      <label>Password<input id="password" type="password" autocomplete="current-password" required></label>
+      <button class="primary" type="submit">Log in</button>
+      <div class="msg bad" id="loginMsg" role="alert"></div>
+      <div class="dim" style="font-size:14px">No password yet, or forgot it? Call Routecast on <a href="tel:+919072525111">+91 90725 25111</a>.</div>
+    </form>
+  </section>
+
+  <div id="appView" class="hide" style="display:flex;flex-direction:column;gap:16px">
+    <div>
+      <div class="label">Bus owner</div>
+      <h1 id="hello">Hello</h1>
+    </div>
+    <div id="buses" style="display:flex;flex-direction:column;gap:16px"></div>
+
+    <details class="card">
+      <summary style="cursor:pointer;font-weight:600;min-height:28px">Change my password</summary>
+      <form id="pwForm" style="display:flex;flex-direction:column;gap:12px;margin-top:12px">
+        <label>Current password<input id="pwOld" type="password" autocomplete="current-password" required></label>
+        <label>New password (8 or more characters)<input id="pwNew" type="password" autocomplete="new-password" minlength="8" required></label>
+        <button class="blue" type="submit">Change password</button>
+        <div class="msg" id="pwMsg" role="status"></div>
+      </form>
+    </details>
+    <div class="dim" style="font-size:14px">Questions? Call Routecast on <a href="tel:+919072525111">+91 90725 25111</a>.</div>
+  </div>
+</main>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
+<script>
+(() => {
+  const KEY = 'rc_owner_token';
+  const $ = (id) => document.getElementById(id);
+  const el = (tag, props = {}, ...kids) => { const n = Object.assign(document.createElement(tag), props); n.append(...kids.filter((k) => k != null)); return n; };
+  const store = { get: () => { try { return localStorage.getItem(KEY); } catch { return null; } }, set: (v) => { try { v ? localStorage.setItem(KEY, v) : localStorage.removeItem(KEY); } catch {} } };
+  let token = store.get(), maps = [], timer = null;
+  const inr = (n) => '₹' + Number(n || 0).toLocaleString('en-IN');
+  const ago = (s) => s == null ? '—' : s < 90 ? `${s} seconds ago` : s < 5400 ? `${Math.round(s / 60)} minutes ago` : s < 172800 ? `${Math.round(s / 3600)} hours ago` : `${Math.round(s / 86400)} days ago`;
+  const monthName = (ym) => new Date(ym + '-01T00:00:00').toLocaleDateString('en-IN', { month: 'long', year: 'numeric' });
+  const dayName = (d) => new Date(d + 'T00:00:00').toLocaleDateString('en-IN', { weekday: 'short' });
+
+  async function api(path, opts = {}) {
+    const res = await fetch('/api' + path, { method: opts.method || 'GET', headers: { ...(opts.body ? { 'Content-Type': 'application/json' } : {}), ...(token ? { Authorization: 'Bearer ' + token } : {}) }, body: opts.body ? JSON.stringify(opts.body) : undefined });
+    const data = await res.json().catch(() => ({}));
+    if (res.status === 401 && path !== '/owner/login') { logout(); throw new Error('Please log in again'); }
+    if (!res.ok) throw new Error(data.error || 'Something went wrong');
+    return data;
+  }
+  function show(on) { $('loginView').classList.toggle('hide', on); $('appView').classList.toggle('hide', !on); $('logout').classList.toggle('hide', !on); }
+  function logout() { token = null; store.set(null); clearInterval(timer); show(false); }
+  $('logout').onclick = logout;
+  $('loginForm').onsubmit = async (e) => {
+    e.preventDefault(); $('loginMsg').textContent = '';
+    try { const r = await api('/owner/login', { method: 'POST', body: { phone: $('phone').value, password: $('password').value } }); token = r.token; store.set(token); $('password').value = ''; start(); }
+    catch (err) { $('loginMsg').textContent = err.message; }
+  };
+  $('pwForm').onsubmit = async (e) => {
+    e.preventDefault();
+    try { await api('/owner/password', { method: 'POST', body: { current: $('pwOld').value, password: $('pwNew').value } }); $('pwForm').reset(); $('pwMsg').textContent = 'Password changed.'; $('pwMsg').className = 'msg ok'; }
+    catch (err) { $('pwMsg').textContent = err.message; $('pwMsg').className = 'msg bad'; }
+  };
+
+  function busCard(b) {
+    const online = b.screens.some((s) => s.online);
+    const lastSeen = b.screens.map((s) => s.last_seen).filter(Boolean).sort().pop();
+    const card = el('section', { className: 'card' },
+      el('div', { style: 'display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap;align-items:flex-start' },
+        el('div', {}, el('h2', { textContent: b.reg_no + (b.name ? ' · ' + b.name : '') }), el('div', { className: 'dim', textContent: b.route ? 'Route ' + b.route : 'Route not set' })),
+        el('span', { className: 'pill ' + (b.screens.length ? (online ? 'ok' : 'bad') : 'warn'), textContent: !b.screens.length ? 'Screen not fitted yet' : online ? '● Screen on' : '● Screen off' })));
+    if (b.screens.length && !online) card.append(el('div', { className: 'dim', textContent: lastSeen ? `Last on ${ago(Math.round((Date.now() - Date.parse(lastSeen)) / 1000))}. It switches on with the bus.` : 'Not switched on yet.' }));
+
+    card.append(el('div', { className: 'grid' },
+      el('div', { className: 'stat' }, el('b', { textContent: b.plays.today }), el('span', { textContent: 'ads played today' })),
+      el('div', { className: 'stat' }, el('b', { textContent: b.plays.week }), el('span', { textContent: 'in the last 7 days' })),
+      el('div', { className: 'stat' }, el('b', { textContent: b.plays.month }), el('span', { textContent: 'this month' }))));
+    if (b.plays.by_day.length) {
+      const max = Math.max(...b.plays.by_day.map((d) => d.n), 1);
+      card.append(el('div', { className: 'label', textContent: 'Ads played, last 7 days' }),
+        el('div', { className: 'bars', style: 'margin-bottom:22px', role: 'img', ariaLabel: b.plays.by_day.map((d) => `${dayName(d.day)} ${d.n}`).join(', ') },
+          ...b.plays.by_day.map((d) => el('div', { style: `height:${Math.round((d.n / max) * 100)}%`, title: `${d.day}: ${d.n}` }, el('span', { textContent: dayName(d.day) })))));
+    }
+    if (b.ads_month.length) {
+      card.append(el('div', { className: 'label', textContent: 'Ads on your bus this month' }),
+        el('table', {}, el('tbody', {}, ...b.ads_month.map((a) => el('tr', {}, el('td', { textContent: a.name }), el('td', { className: 'n', textContent: a.n + ' plays' }))))));
+    }
+
+    card.append(el('div', { className: 'label', textContent: `Rent · ${inr(b.rent_month)} a month` }));
+    if (!b.rent.months.length) card.append(el('div', { className: 'dim', textContent: 'Rent starts from the day the screen goes live.' }));
+    else {
+      if (b.rent.due) card.append(el('div', { className: 'warn', textContent: `${inr(b.rent.due)} due to you. Routecast pays each month's rent in the following month.` }));
+      card.append(el('table', {}, el('tbody', {}, ...b.rent.months.slice(0, 12).map((m) => el('tr', {},
+        el('td', { textContent: monthName(m.month) }), el('td', { className: 'n', textContent: inr(m.paid_amount ?? m.amount) }),
+        el('td', { className: m.status === 'paid' ? 'ok' : m.status === 'due' ? 'warn' : 'dim', textContent: m.status === 'paid' ? `Paid ${m.paid_on}` : m.status === 'due' ? 'Due' : 'This month' }))))));
+    }
+
+    card.append(el('div', { className: 'label', textContent: 'Where your bus is' }));
+    if (b.location && window.L) {
+      const box = el('div', { className: 'map' });
+      card.append(box, el('div', { className: 'dim', textContent: `Updated ${ago(b.location.age_s)}${b.location.speed_kmh ? ` · ${Math.round(b.location.speed_kmh)} km/h` : ''}` }));
+      requestAnimationFrame(() => {
+        const m = L.map(box, { zoomControl: true, attributionControl: true }).setView([b.location.lat, b.location.lng], 15);
+        L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 19, attribution: '© OpenStreetMap' }).addTo(m);
+        L.circleMarker([b.location.lat, b.location.lng], { radius: 10, color: '#0B1530', weight: 3, fillColor: '#C6FF3D', fillOpacity: 1 }).addTo(m);
+        maps.push(m);
+      });
+    } else card.append(el('div', { className: 'dim', textContent: 'No location yet. It shows once the bus tracker or screen is on.' }));
+    return card;
+  }
+
+  async function load() {
+    const d = await api('/owner/me');
+    $('hello').textContent = `Hello, ${d.owner.name}`;
+    maps.forEach((m) => m.remove()); maps = [];
+    $('buses').innerHTML = '';
+    if (!d.buses.length) $('buses').append(el('div', { className: 'card' }, 'No bus is linked to your login yet. Call Routecast to link it.'));
+    for (const b of d.buses) $('buses').append(busCard(b));
+  }
+  async function start() {
+    show(true);
+    try { await load(); } catch (e) { $('buses').textContent = e.message; }
+    clearInterval(timer); timer = setInterval(() => { if (token && !document.hidden) load().catch(() => {}); }, 60000);
+  }
+  if (token) start(); else show(false);
+})();
+</script>
+</body>
+</html>

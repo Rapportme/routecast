@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Routecast · Wi-Fi sign-ups</title>
+<link rel="icon" href="/icon.png">
+<link rel="stylesheet" href="/assets/rc.css">
+
+</head>
+<body>
+<main>
+  <header>
+    <a href="/tools/"><img src="/logo-navy.png" alt="Routecast tools"></a>
+    <button class="small hide noprint" id="logout" type="button">Log out</button>
+  </header>
+  <section id="loginView" class="card hide">
+    <h1>Wi-Fi sign-ups</h1>
+    <div>Log in with your Routecast dashboard account.</div>
+    <form id="loginForm" style="display:flex;flex-direction:column;gap:12px">
+      <label>Email<input id="email" type="email" autocomplete="username" required></label>
+      <label>Password<input id="password" type="password" autocomplete="current-password" required></label>
+      <button class="blue" type="submit">Log in</button>
+      <div class="msg bad" id="loginMsg" role="alert"></div>
+    </form>
+  </section>
+
+  <div id="appView" class="hide" style="display:flex;flex-direction:column;gap:16px">
+    <h1>Wi-Fi sign-ups</h1>
+    <section class="card">
+      <div class="dim">Passengers who signed up for free Wi-Fi on a bus. Only those with "offers" ticked agreed to hear about offers.</div>
+      <div class="grid" id="stats"></div>
+      <div class="row"><button class="blue" type="button" id="csv">Download all (CSV)</button></div>
+      <div class="scroll"><table>
+        <thead><tr><th>When</th><th>Name</th><th>Mobile</th><th>Bus</th><th>Offers</th></tr></thead>
+        <tbody id="rows"></tbody>
+      </table></div>
+      <div class="msg" id="msg" role="status"></div>
+    </section>
+  </div>
+</main>
+<script src="/assets/rc-admin.js"></script>
+<script>
+(() => {
+  const { api, $, el, say, download, istDate } = RC;
+  RC.boot(async () => {
+    try {
+      const [list, buses] = await Promise.all([api('/admin/wifi_signups'), api('/admin/buses')]);
+      const bus = new Map(buses.map((b) => [b.id, b.reg_no]));
+      const today = istDate(), ist = (u) => new Date(Date.parse(u.replace(' ', 'T') + 'Z'));
+      const todayN = list.filter((x) => istDate(ist(x.created_at)) === today).length;
+      $('stats').innerHTML = '';
+      for (const [v, t] of [[list.length, 'sign-ups in all'], [todayN, 'today'], [list.filter((x) => x.offers_ok).length, 'agreed to offers']])
+        $('stats').append(el('div', { className: 'stat' }, el('b', { textContent: v }), el('span', { textContent: t })));
+      $('rows').innerHTML = '';
+      for (const x of list.slice(0, 500)) $('rows').append(el('tr', {},
+        el('td', { textContent: ist(x.created_at).toLocaleString('en-IN', { dateStyle: 'medium', timeStyle: 'short' }) }),
+        el('td', { textContent: x.name }), el('td', { textContent: x.phone }), el('td', { textContent: bus.get(x.bus_id) || '—' }),
+        el('td', { textContent: x.offers_ok ? 'yes' : 'no', className: x.offers_ok ? 'ok' : 'dim' })));
+      if (!list.length) $('rows').append(el('tr', {}, el('td', { colSpan: 5, className: 'dim', textContent: 'No sign-ups yet.' })));
+    } catch (e) { say('msg', e.message, 'bad'); }
+  });
+  $('csv').onclick = () => download('/admin/wifi-signups.csv', 'routecast-wifi-signups.csv').catch((e) => say('msg', e.message, 'bad'));
+})();
+</script>
+</body>
+</html>

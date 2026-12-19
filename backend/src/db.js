@@ -185,6 +185,47 @@ const MIGRATIONS = [
   `
   INSERT INTO settings (key, value) VALUES ('max_ad_seconds','30');
   `,
+  // 5: bus owner logins and rent, free Wi-Fi with passenger sign-up, daily summary.
+  `
+  CREATE TABLE owners (
+    id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL,
+    phone TEXT NOT NULL UNIQUE,        -- the owner logs in with this
+    email TEXT,
+    password_hash TEXT,                -- NULL until the admin sets one
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+  );
+  ALTER TABLE buses ADD COLUMN owner_id INTEGER REFERENCES owners(id) ON DELETE SET NULL;
+  ALTER TABLE buses ADD COLUMN rent_month INTEGER NOT NULL DEFAULT 3000;
+  ALTER TABLE buses ADD COLUMN live_date TEXT;          -- the day the screen went live; rent counts from here
+  ALTER TABLE buses ADD COLUMN wifi_ssid TEXT;
+  ALTER TABLE buses ADD COLUMN wifi_password TEXT;
+  CREATE TABLE rent_payments (
+    id INTEGER PRIMARY KEY,
+    bus_id INTEGER NOT NULL REFERENCES buses(id) ON DELETE CASCADE,
+    month TEXT NOT NULL,               -- YYYY-MM the rent is for
+    amount INTEGER NOT NULL,
+    paid_on TEXT NOT NULL,             -- YYYY-MM-DD
+    reference TEXT,                    -- UTR / cheque no.
+    notes TEXT,
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    UNIQUE (bus_id, month)
+  );
+  CREATE TABLE wifi_signups (
+    id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL,
+    phone TEXT NOT NULL,
+    bus_id INTEGER REFERENCES buses(id) ON DELETE SET NULL,
+    route_id INTEGER REFERENCES routes(id) ON DELETE SET NULL,
+    offers_ok INTEGER NOT NULL DEFAULT 0,   -- agreed to hear about offers
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+  );
+  CREATE INDEX wifi_signups_date ON wifi_signups(created_at);
+  INSERT INTO settings (key, value) VALUES
+    ('wifi_on','1'),
+    ('wifi_every','6'),
+    ('summary_last_sent','');
+  `,
 ];
 
 function migrate(db) {
