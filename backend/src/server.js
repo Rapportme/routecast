@@ -21,6 +21,7 @@ const ROOT = path.resolve(__dirname, '..', '..');
 const env = process.env;
 const DATA_DIR = path.resolve(env.DATA_DIR || path.join(ROOT, 'backend', 'data'));
 const MEDIA_DIR = path.join(DATA_DIR, 'media');
+const DOCS_DIR = path.join(DATA_DIR, 'docs');   // bus papers: never served publicly
 const DASHBOARD_DIR = path.resolve(env.DASHBOARD_DIR || path.join(ROOT, 'dashboard', 'dist'));
 const PLAYER_DIR = path.resolve(env.PLAYER_DIR || path.join(ROOT, 'player'));
 const WEBSITE_DIR = env.WEBSITE_DIR ? path.resolve(env.WEBSITE_DIR) : null; // only for local testing
@@ -34,6 +35,7 @@ const SUMMARY_TO = (env.SUMMARY_TO || '').trim();   // comma-separated; the dail
 const TZ = 'Asia/Kolkata';
 
 fs.mkdirSync(MEDIA_DIR, { recursive: true });
+fs.mkdirSync(DOCS_DIR, { recursive: true });
 const db = openDb(DATA_DIR);
 
 // JWT secret: from env, else generated once and kept in the data folder.
@@ -163,7 +165,8 @@ const RESOURCES = {
   },
   buses: {
     table: 'buses', fields: ['reg_no', 'name', 'route_id', 'owner_name', 'owner_phone', 'status', 'notes', 'tracker_imei',
-      'owner_id', 'rent_month', 'live_date', 'wifi_ssid', 'wifi_password'],
+      'owner_id', 'rent_month', 'live_date', 'wifi_ssid', 'wifi_password',
+      'make_model', 'seats', 'permit_no', 'permit_valid_to', 'contact_name', 'contact_phone'],
     filters: ['route_id', 'status', 'owner_id'], order: 'reg_no', roles: ['admin', 'tech', 'sales'],
   },
   screens: { table: 'screens', fields: ['bus_id', 'label'], filters: ['bus_id'], order: 'label', roles: ['admin', 'tech'] },
@@ -352,19 +355,19 @@ function checkCapacity(b, excludeId) {
 // ---------- creatives upload ----------
 const MIME_OK = /^(image\/(jpeg|png|webp|gif)|video\/(mp4|webm))$/;
 
-async function saveUpload(part, allow) {
+async function saveUpload(part, allow, dir = MEDIA_DIR) {
   if (!allow.test(part.mimetype)) throw httpError(400, `File type ${part.mimetype} isn't supported`);
   const ext = (path.extname(part.filename || '') || '').toLowerCase().replace(/[^.a-z0-9]/g, '').slice(0, 6);
   const file = `${Date.now().toString(36)}-${crypto.randomBytes(6).toString('hex')}${ext}`;
-  await pipeline(part.file, fs.createWriteStream(path.join(MEDIA_DIR, file)));
-  if (part.file.truncated) { fs.rmSync(path.join(MEDIA_DIR, file), { force: true }); throw httpError(413, 'File too large'); }
-  return { file, mime: part.mimetype };
+  await pipeline(part.file, fs.createWriteStream(path.join(dir, file)));
+  if (part.file.truncated) { fs.rmSync(path.join(dir, file), { force: true }); throw httpError(413, 'File too large'); }
+  return { file, mime: part.mimetype, name: String(part.filename || '').slice(0, 120) };
 }
 
-async function readMultipart(req, allow) {
+async function readMultipart(req, allow, dir) {
   const fields = {}; let saved = null;
   for await (const part of req.parts()) {
-    if (part.type === 'file') saved = await saveUpload(part, allow);
+    if (part.type === 'file') saved = await saveUpload(part, allow, dir);
     else fields[part.fieldname] = part.value;
   }
   return { fields, saved };
@@ -893,17 +896,107 @@ app.get('/api/owner/me', { preHandler: [requireOwner] }, async (req) => {
       const days = all(`SELECT ${IST_DAY} day, COUNT(*) n FROM play_logs WHERE bus_id = ? AND ${IST_DAY} >= ? GROUP BY day ORDER BY day`, b.id, week);
       const ads = all(`SELECT COALESCE(a.name, 'Routecast') name, COUNT(*) n FROM play_logs p LEFT JOIN advertisers a ON a.id = p.advertiser_id
         WHERE p.bus_id = ? AND date(p.played_at, '+5 hours', '+30 minutes') >= ? GROUP BY p.advertiser_id ORDER BY n DESC LIMIT 12`, b.id, monthStart);
+      const stops = b.route_id ? routeStops(b.route_id) : [];
+      const spot = liveSpot(b, screens);
+      const here = spot && stops.length > 1 ? alongRoute(stops, spot.lat, spot.lng) : null;
+      const near = here && here.off_m < 1500 ? stops.reduce((a, s) => (Math.abs(s.km - here.km) < Math.abs(a.km - here.km) ? s : a), stops[0]) : null;
       return {
         id: b.id, reg_no: b.reg_no, name: b.name, route: b.route_code ? `${b.route_code} · ${b.route_name}` : null,
+        profile: { name: b.name, make_model: b.make_model, seats: b.seats, permit_no: b.permit_no, permit_valid_to: b.permit_valid_to, contact_name: b.contact_name, contact_phone: b.contact_phone },
+        documents: all('SELECT * FROM bus_documents WHERE bus_id = ? ORDER BY id DESC', b.id).map(docRow),
+        stops: stops.map((s) => ({ name: s.name_en, lat: s.lat, lng: s.lng })),
+        near_stop: near ? near.name_en : null,
         live_date: b.live_date, rent_month: b.rent_month,
         screens: screens.map((x) => ({ label: x.label, online: x.online, last_seen: x.last_seen ? x.last_seen.replace(' ', 'T') + 'Z' : null })),
         plays: { today: count(today), week: count(week), month: count(monthStart), by_day: days },
         ads_month: ads,
         rent: rentFor(b, today),
-        location: liveSpot(b, screens),
+        location: spot,
       };
     });
   return { owner: { name: req.owner.name, phone: req.owner.phone }, today, buses };
+});
+
+
+// ---------- bus documents (RC, permit, AVIS permit) ----------
+const DOC_OK = /^(application\/pdf|image\/(jpeg|png|webp|heic|heif))$/;
+const DOC_KINDS = { rc: 'RC book', permit: 'Permit', avis: 'AVIS permit', other: 'Other' };
+const docRow = (d) => ({ id: d.id, bus_id: d.bus_id, kind: d.kind, kind_label: DOC_KINDS[d.kind], original_name: d.original_name, mime: d.mime, uploaded_by: d.uploaded_by, created_at: d.created_at.replace(' ', 'T') + 'Z' });
+async function addDocument(req, busId, by, allowedKinds) {
+  const { fields, saved } = await readMultipart(req, DOC_OK, DOCS_DIR);
+  if (!saved) throw httpError(400, 'Choose a PDF or a photo');
+  if (fs.statSync(path.join(DOCS_DIR, saved.file)).size > 15 * 1024 * 1024) { fs.rmSync(path.join(DOCS_DIR, saved.file), { force: true }); throw httpError(413, 'Keep documents under 15 MB'); }
+  const kind = String(fields.kind || '');
+  if (!allowedKinds.includes(kind)) { fs.rmSync(path.join(DOCS_DIR, saved.file), { force: true }); throw httpError(400, 'Pick what the document is'); }
+  const r = run('INSERT INTO bus_documents (bus_id, kind, file, mime, original_name, uploaded_by) VALUES (?,?,?,?,?,?)', busId, kind, saved.file, saved.mime, saved.name || null, by);
+  return docRow(one('SELECT * FROM bus_documents WHERE id = ?', r.lastInsertRowid));
+}
+function sendDocument(reply, d, bus) {
+  const ext = (path.extname(d.file) || (d.mime === 'application/pdf' ? '.pdf' : '')).toLowerCase();
+  const name = `${(bus?.reg_no || 'bus').replace(/[^A-Za-z0-9]+/g, '-')}-${DOC_KINDS[d.kind].replace(/[^A-Za-z0-9]+/g, '-')}${ext}`;
+  reply.header('Content-Type', d.mime).header('Content-Disposition', `attachment; filename="${name}"`).header('Cache-Control', 'private, no-store');
+  return reply.send(fs.createReadStream(path.join(DOCS_DIR, d.file)));
+}
+function removeDocument(d) { run('DELETE FROM bus_documents WHERE id = ?', d.id); fs.rm(path.join(DOCS_DIR, d.file), { force: true }, () => {}); }
+
+app.get('/api/admin/buses/:id/documents', { preHandler: [requireUser] }, async (req) =>
+  all('SELECT * FROM bus_documents WHERE bus_id = ? ORDER BY id DESC', req.params.id).map(docRow));
+app.post('/api/admin/buses/:id/documents', { preHandler: [requireUser, requireRole('admin', 'sales')] }, async (req, reply) => {
+  if (!one('SELECT id FROM buses WHERE id = ?', req.params.id)) throw httpError(404, 'Bus not found');
+  reply.code(201);
+  return addDocument(req, Number(req.params.id), 'routecast', Object.keys(DOC_KINDS));
+});
+app.get('/api/admin/documents/:id', { preHandler: [requireUser] }, async (req, reply) => {
+  const d = one('SELECT * FROM bus_documents WHERE id = ?', req.params.id);
+  if (!d) throw httpError(404, 'Document not found');
+  return sendDocument(reply, d, one('SELECT reg_no FROM buses WHERE id = ?', d.bus_id));
+});
+app.delete('/api/admin/documents/:id', { preHandler: [requireUser, requireRole('admin', 'sales')] }, async (req) => {
+  const d = one('SELECT * FROM bus_documents WHERE id = ?', req.params.id);
+  if (!d) throw httpError(404, 'Document not found');
+  removeDocument(d);
+  return { ok: true };
+});
+
+// The owner may only touch buses linked to their login.
+function ownBus(req, id) {
+  const b = one('SELECT * FROM buses WHERE id = ? AND owner_id = ?', id, req.owner.id);
+  if (!b) throw httpError(404, 'Bus not found');
+  return b;
+}
+const OWNER_BUS_FIELDS = ['name', 'make_model', 'seats', 'permit_no', 'permit_valid_to', 'contact_name', 'contact_phone'];
+app.patch('/api/owner/buses/:id', { preHandler: [requireOwner] }, async (req) => {
+  const b = ownBus(req, req.params.id);
+  const d = req.body || {}, set = {};
+  for (const f of OWNER_BUS_FIELDS) if (d[f] !== undefined) set[f] = d[f] === '' ? null : d[f];
+  if (set.name !== undefined && set.name !== null) set.name = String(set.name).trim().slice(0, 60) || null;
+  if (set.make_model) set.make_model = String(set.make_model).trim().slice(0, 80);
+  if (set.permit_no) set.permit_no = String(set.permit_no).trim().slice(0, 40);
+  if (set.contact_name) set.contact_name = String(set.contact_name).trim().slice(0, 80);
+  if (set.seats !== undefined && set.seats !== null) { set.seats = Math.round(Number(set.seats)); if (!(set.seats > 0 && set.seats < 200)) throw httpError(400, 'Seats must be a number'); }
+  if (set.permit_valid_to && !isDate(set.permit_valid_to)) throw httpError(400, 'Permit valid till must be a date');
+  if (set.contact_phone) { set.contact_phone = normPhone(set.contact_phone); if (!set.contact_phone) throw httpError(400, 'Give a 10-digit contact number'); }
+  const keys = Object.keys(set);
+  if (keys.length) run(`UPDATE buses SET ${keys.map((k) => `${k} = ?`).join(', ')} WHERE id = ?`, ...keys.map((k) => set[k]), b.id);
+  return { ok: true };
+});
+app.post('/api/owner/buses/:id/documents', { preHandler: [requireOwner] }, async (req, reply) => {
+  const b = ownBus(req, req.params.id);
+  reply.code(201);
+  return addDocument(req, b.id, 'owner', ['rc', 'permit']);
+});
+app.get('/api/owner/documents/:id', { preHandler: [requireOwner] }, async (req, reply) => {
+  const d = one('SELECT * FROM bus_documents WHERE id = ?', req.params.id);
+  if (!d) throw httpError(404, 'Document not found');
+  return sendDocument(reply, d, ownBus(req, d.bus_id));
+});
+app.delete('/api/owner/documents/:id', { preHandler: [requireOwner] }, async (req) => {
+  const d = one('SELECT * FROM bus_documents WHERE id = ?', req.params.id);
+  if (!d) throw httpError(404, 'Document not found');
+  ownBus(req, d.bus_id);
+  if (d.uploaded_by !== 'owner') throw httpError(403, 'Only Routecast can remove this document');
+  removeDocument(d);
+  return { ok: true };
 });
 
 // ---------- free Wi-Fi sign-up (public) ----------

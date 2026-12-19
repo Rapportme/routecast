@@ -17,7 +17,7 @@
 
   <section id="loginView" class="card hide">
     <h1>Bus owner login</h1>
-    <div>See your Routecast screen, the ads it plays and your rent.</div>
+    <div>Keep your bus details and papers up to date, and see where your bus is.</div>
     <form id="loginForm" style="display:flex;flex-direction:column;gap:12px">
       <label>Mobile number<input id="phone" type="tel" inputmode="tel" autocomplete="username" required placeholder="98xxxxxxxx"></label>
       <label>Password<input id="password" type="password" autocomplete="current-password" required></label>
@@ -54,10 +54,7 @@
   const el = (tag, props = {}, ...kids) => { const n = Object.assign(document.createElement(tag), props); n.append(...kids.filter((k) => k != null)); return n; };
   const store = { get: () => { try { return localStorage.getItem(KEY); } catch { return null; } }, set: (v) => { try { v ? localStorage.setItem(KEY, v) : localStorage.removeItem(KEY); } catch {} } };
   let token = store.get(), maps = [], timer = null;
-  const inr = (n) => '₹' + Number(n || 0).toLocaleString('en-IN');
-  const ago = (s) => s == null ? '—' : s < 90 ? `${s} seconds ago` : s < 5400 ? `${Math.round(s / 60)} minutes ago` : s < 172800 ? `${Math.round(s / 3600)} hours ago` : `${Math.round(s / 86400)} days ago`;
-  const monthName = (ym) => new Date(ym + '-01T00:00:00').toLocaleDateString('en-IN', { month: 'long', year: 'numeric' });
-  const dayName = (d) => new Date(d + 'T00:00:00').toLocaleDateString('en-IN', { weekday: 'short' });
+  const ago = (s) => s == null ? "—" : s < 15 ? "just now" : s < 90 ? `${s} seconds ago` : s < 5400 ? `${Math.round(s / 60)} minutes ago` : s < 172800 ? `${Math.round(s / 3600)} hours ago` : `${Math.round(s / 86400)} days ago`;
 
   async function api(path, opts = {}) {
     const res = await fetch('/api' + path, { method: opts.method || 'GET', headers: { ...(opts.body ? { 'Content-Type': 'application/json' } : {}), ...(token ? { Authorization: 'Bearer ' + token } : {}) }, body: opts.body ? JSON.stringify(opts.body) : undefined });
@@ -80,47 +77,111 @@
     catch (err) { $('pwMsg').textContent = err.message; $('pwMsg').className = 'msg bad'; }
   };
 
+  const fmtDate = (iso) => new Date(iso).toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' });
+  async function download(d) {
+    const res = await fetch('/api/owner/documents/' + d.id, { headers: { Authorization: 'Bearer ' + token } });
+    if (!res.ok) throw new Error('Could not download');
+    const name = (res.headers.get('Content-Disposition') || '').match(/filename="([^"]+)"/)?.[1] || 'document';
+    const url = URL.createObjectURL(await res.blob());
+    const a = el('a', { href: url, download: name }); document.body.append(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 5000);
+  }
+  const field = (label, input) => el('label', {}, label, input);
+
   function busCard(b) {
-    const online = b.screens.some((s) => s.online);
-    const lastSeen = b.screens.map((s) => s.last_seen).filter(Boolean).sort().pop();
     const card = el('section', { className: 'card' },
-      el('div', { style: 'display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap;align-items:flex-start' },
-        el('div', {}, el('h2', { textContent: b.reg_no + (b.name ? ' · ' + b.name : '') }), el('div', { className: 'dim', textContent: b.route ? 'Route ' + b.route : 'Route not set' })),
-        el('span', { className: 'pill ' + (b.screens.length ? (online ? 'ok' : 'bad') : 'warn'), textContent: !b.screens.length ? 'Screen not fitted yet' : online ? '● Screen on' : '● Screen off' })));
-    if (b.screens.length && !online) card.append(el('div', { className: 'dim', textContent: lastSeen ? `Last on ${ago(Math.round((Date.now() - Date.parse(lastSeen)) / 1000))}. It switches on with the bus.` : 'Not switched on yet.' }));
+      el('div', {}, el('h2', { textContent: b.reg_no + (b.name ? ' · ' + b.name : '') }), el('div', { className: 'dim', textContent: b.route ? 'Route ' + b.route : 'Route not set yet' })));
 
-    card.append(el('div', { className: 'grid' },
-      el('div', { className: 'stat' }, el('b', { textContent: b.plays.today }), el('span', { textContent: 'ads played today' })),
-      el('div', { className: 'stat' }, el('b', { textContent: b.plays.week }), el('span', { textContent: 'in the last 7 days' })),
-      el('div', { className: 'stat' }, el('b', { textContent: b.plays.month }), el('span', { textContent: 'this month' }))));
-    if (b.plays.by_day.length) {
-      const max = Math.max(...b.plays.by_day.map((d) => d.n), 1);
-      card.append(el('div', { className: 'label', textContent: 'Ads played, last 7 days' }),
-        el('div', { className: 'bars', style: 'margin-bottom:22px', role: 'img', ariaLabel: b.plays.by_day.map((d) => `${dayName(d.day)} ${d.n}`).join(', ') },
-          ...b.plays.by_day.map((d) => el('div', { style: `height:${Math.round((d.n / max) * 100)}%`, title: `${d.day}: ${d.n}` }, el('span', { textContent: dayName(d.day) })))));
-    }
-    if (b.ads_month.length) {
-      card.append(el('div', { className: 'label', textContent: 'Ads on your bus this month' }),
-        el('table', {}, el('tbody', {}, ...b.ads_month.map((a) => el('tr', {}, el('td', { textContent: a.name }), el('td', { className: 'n', textContent: a.n + ' plays' }))))));
-    }
+    // 1. Bus profile
+    const p = b.profile;
+    const inp = {
+      name: el('input', { value: p.name || '', maxLength: 60, placeholder: 'e.g. Sreeram' }),
+      make_model: el('input', { value: p.make_model || '', maxLength: 80, placeholder: 'e.g. Ashok Leyland Viking' }),
+      seats: el('input', { type: 'number', inputMode: 'numeric', min: 1, max: 199, value: p.seats || '' }),
+      permit_no: el('input', { value: p.permit_no || '', maxLength: 40 }),
+      permit_valid_to: el('input', { type: 'date', value: p.permit_valid_to || '' }),
+      contact_name: el('input', { value: p.contact_name || '', maxLength: 80, autocomplete: 'name' }),
+      contact_phone: el('input', { type: 'tel', inputMode: 'tel', value: p.contact_phone || '', maxLength: 16, placeholder: '98xxxxxxxx' }),
+    };
+    const pmsg = el('div', { className: 'msg', role: 'status' });
+    const form = el('form', { style: 'display:flex;flex-direction:column;gap:12px' },
+      el('div', { className: 'row' }, field('Bus name', inp.name), field('Make and model', inp.make_model)),
+      el('div', { className: 'row' }, field('Seats', inp.seats), field('Permit number', inp.permit_no), field('Permit valid till', inp.permit_valid_to)),
+      el('div', { className: 'row' }, field('Contact person', inp.contact_name), field('Contact number', inp.contact_phone)),
+      el('button', { className: 'blue', type: 'submit', textContent: 'Save bus details' }), pmsg);
+    form.onsubmit = async (e) => {
+      e.preventDefault();
+      try {
+        const body = {}; for (const [k, v] of Object.entries(inp)) body[k] = v.value.trim();
+        await api('/owner/buses/' + b.id, { method: 'PATCH', body });
+        pmsg.textContent = 'Saved.'; pmsg.className = 'msg ok';
+      } catch (err) { pmsg.textContent = err.message; pmsg.className = 'msg bad'; }
+    };
+    card.append(el('div', { className: 'label', textContent: '1 · Bus details' }), form);
 
-    card.append(el('div', { className: 'label', textContent: `Rent · ${inr(b.rent_month)} a month` }));
-    if (!b.rent.months.length) card.append(el('div', { className: 'dim', textContent: 'Rent starts from the day the screen goes live.' }));
-    else {
-      if (b.rent.due) card.append(el('div', { className: 'warn', textContent: `${inr(b.rent.due)} due to you. Routecast pays each month's rent in the following month.` }));
-      card.append(el('table', {}, el('tbody', {}, ...b.rent.months.slice(0, 12).map((m) => el('tr', {},
-        el('td', { textContent: monthName(m.month) }), el('td', { className: 'n', textContent: inr(m.paid_amount ?? m.amount) }),
-        el('td', { className: m.status === 'paid' ? 'ok' : m.status === 'due' ? 'warn' : 'dim', textContent: m.status === 'paid' ? `Paid ${m.paid_on}` : m.status === 'due' ? 'Due' : 'This month' }))))));
-    }
+    // 2 + 3. Documents
+    const mine = b.documents.filter((d) => d.uploaded_by === 'owner');
+    const avis = b.documents.filter((d) => d.kind === 'avis');
+    const docLine = (d, canDelete) => {
+      const dl = el('button', { type: 'button', className: 'small', textContent: 'Download' });
+      dl.setAttribute('aria-label', 'Download ' + d.kind_label);
+      dl.onclick = () => download(d).catch((e) => alert(e.message));
+      const row = el('div', { className: 'row', style: 'align-items:center;border-top:1px solid var(--line);padding-top:8px' },
+        el('div', {}, el('b', { textContent: d.kind_label }), el('div', { className: 'dim', style: 'font-size:13px', textContent: `${d.original_name || ''} · ${fmtDate(d.created_at)}` })), dl);
+      if (canDelete) {
+        const rm = el('button', { type: 'button', className: 'small', textContent: 'Remove' });
+        rm.setAttribute('aria-label', 'Remove ' + d.kind_label);
+        rm.onclick = async () => {
+          if (!rm.dataset.sure) { rm.dataset.sure = 1; rm.textContent = 'Sure?'; setTimeout(() => { delete rm.dataset.sure; rm.textContent = 'Remove'; }, 4000); return; }
+          try { await api('/owner/documents/' + d.id, { method: 'DELETE' }); load(); } catch (e) { alert(e.message); }
+        };
+        row.append(rm);
+      }
+      return row;
+    };
+    const kind = el('select', {}, el('option', { value: 'rc', textContent: 'RC book' }), el('option', { value: 'permit', textContent: 'Permit' }));
+    const file = el('input', { type: 'file', accept: 'application/pdf,image/*' });
+    const umsg = el('div', { className: 'msg', role: 'status' });
+    const up = el('button', { type: 'submit', className: 'primary', textContent: 'Upload' });
+    const upForm = el('form', { className: 'row', style: 'align-items:flex-end' }, field('Document', kind), field('PDF or photo', file), up);
+    upForm.onsubmit = async (e) => {
+      e.preventDefault();
+      if (!file.files[0]) { umsg.textContent = 'Choose a PDF or a photo first.'; umsg.className = 'msg bad'; return; }
+      const fd = new FormData(); fd.append('kind', kind.value); fd.append('file', file.files[0]);
+      up.disabled = true; umsg.textContent = 'Uploading…'; umsg.className = 'msg';
+      try {
+        const res = await fetch('/api/owner/buses/' + b.id + '/documents', { method: 'POST', headers: { Authorization: 'Bearer ' + token }, body: fd });
+        const d = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(d.error || (res.status === 413 ? 'That file is too large.' : 'Upload failed'));
+        load();
+      } catch (err) { umsg.textContent = err.message; umsg.className = 'msg bad'; }
+      finally { up.disabled = false; }
+    };
+    card.append(el('div', { className: 'label', textContent: '2 · RC and permit' }),
+      el('div', { className: 'dim', style: 'font-size:14px', textContent: 'Upload a clear photo or PDF. Routecast uses these to apply for the AVIS permit for the screen.' }),
+      upForm, umsg, ...(mine.length ? mine.map((d) => docLine(d, true)) : [el('div', { className: 'dim', textContent: 'Nothing uploaded yet.' })]));
+    card.append(el('div', { className: 'label', textContent: '3 · AVIS permit' }),
+      ...(avis.length ? avis.map((d) => docLine(d, false)) : [el('div', { className: 'dim', textContent: 'Routecast adds the AVIS permit here once it is approved. You can then download it.' })]));
 
-    card.append(el('div', { className: 'label', textContent: 'Where your bus is' }));
-    if (b.location && window.L) {
+    // 4. Track bus
+    card.append(el('div', { className: 'label', textContent: '4 · Track bus' }));
+    if (window.L && (b.location || b.stops.length)) {
       const box = el('div', { className: 'map' });
-      card.append(box, el('div', { className: 'dim', textContent: `Updated ${ago(b.location.age_s)}${b.location.speed_kmh ? ` · ${Math.round(b.location.speed_kmh)} km/h` : ''}` }));
+      const info = el('div', { className: 'dim' });
+      info.textContent = b.location
+        ? `${b.near_stop ? 'Near ' + b.near_stop + ' · ' : ''}updated ${ago(b.location.age_s).replace(/^just now$/, "just now")}${b.location.speed_kmh ? ` · ${Math.round(b.location.speed_kmh)} km/h` : ''}`
+        : 'No location yet. It shows once the bus tracker or screen is on.';
+      card.append(box, info);
       requestAnimationFrame(() => {
-        const m = L.map(box, { zoomControl: true, attributionControl: true }).setView([b.location.lat, b.location.lng], 15);
+        const m = L.map(box);
         L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 19, attribution: '© OpenStreetMap' }).addTo(m);
-        L.circleMarker([b.location.lat, b.location.lng], { radius: 10, color: '#0B1530', weight: 3, fillColor: '#C6FF3D', fillOpacity: 1 }).addTo(m);
+        const pts = b.stops.map((s) => [s.lat, s.lng]);
+        if (pts.length > 1) L.polyline(pts, { color: '#2F6BFF', weight: 5, opacity: 0.8 }).addTo(m);
+        for (const s of b.stops) L.circleMarker([s.lat, s.lng], { radius: 5, color: '#0B1530', weight: 2, fillColor: '#fff', fillOpacity: 1 }).bindTooltip(s.name).addTo(m);
+        if (b.location) {
+          L.circleMarker([b.location.lat, b.location.lng], { radius: 11, color: '#0B1530', weight: 3, fillColor: '#C6FF3D', fillOpacity: 1 }).addTo(m);
+          m.setView([b.location.lat, b.location.lng], 15);
+        } else m.fitBounds(L.latLngBounds(pts).pad(0.1));
         maps.push(m);
       });
     } else card.append(el('div', { className: 'dim', textContent: 'No location yet. It shows once the bus tracker or screen is on.' }));
@@ -138,7 +199,7 @@
   async function start() {
     show(true);
     try { await load(); } catch (e) { $('buses').textContent = e.message; }
-    clearInterval(timer); timer = setInterval(() => { if (token && !document.hidden) load().catch(() => {}); }, 60000);
+    clearInterval(timer); timer = setInterval(() => { const a = document.activeElement; if (token && !document.hidden && !(a && /INPUT|SELECT|TEXTAREA/.test(a.tagName)) && ![...document.querySelectorAll('input[type=file]')].some((f) => f.files.length)) load().catch(() => {}); }, 30000);
   }
   if (token) start(); else show(false);
 })();

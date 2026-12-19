@@ -45,7 +45,7 @@
 
     <section class="card">
       <h2>Buses</h2>
-      <div class="dim">Pick each bus's owner, its monthly rent and the day its screen went live (rent counts from that day). Wi-Fi name and password are shown as a QR code on that bus's screen; leave them empty for no Wi-Fi slide.</div>
+      <div class="dim">Pick each bus's owner, its monthly rent and the day its screen went live (rent counts from that day). Wi-Fi name and password are shown as a QR code on that bus's screen; leave them empty for no Wi-Fi slide. Upload the AVIS permit here once approved; the owner downloads it from their login.</div>
       <div id="busRows" style="display:flex;flex-direction:column;gap:12px"></div>
       <div class="msg" id="busMsg" role="status"></div>
     </section>
@@ -117,10 +117,46 @@
         } catch (e) { say('busMsg', `${b.reg_no}: ${e.message}`, 'bad'); }
       };
       const lab = (t, n) => el('label', {}, t, n);
+      const prof = [b.make_model, b.seats ? b.seats + ' seats' : null, b.permit_no ? 'Permit ' + b.permit_no + (b.permit_valid_to ? ' till ' + b.permit_valid_to : '') : null,
+        b.contact_name || b.contact_phone ? 'Contact ' + [b.contact_name, b.contact_phone].filter(Boolean).join(' ') : null].filter(Boolean).join(' · ');
+      const docs = el('div', { style: 'display:flex;flex-direction:column;gap:6px' });
+      const kind = el('select', {}, el('option', { value: 'avis', textContent: 'AVIS permit' }), el('option', { value: 'rc', textContent: 'RC book' }), el('option', { value: 'permit', textContent: 'Permit' }), el('option', { value: 'other', textContent: 'Other' }));
+      const file = el('input', { type: 'file', accept: 'application/pdf,image/*' });
+      const up = el('button', { type: 'button', className: 'small primary', textContent: 'Upload' });
+      up.onclick = async () => {
+        if (!file.files[0]) return say('busMsg', 'Choose a file first.', 'bad');
+        const fd = new FormData(); fd.append('kind', kind.value); fd.append('file', file.files[0]);
+        try {
+          const res = await fetch(`/api/admin/buses/${b.id}/documents`, { method: 'POST', headers: { Authorization: 'Bearer ' + localStorage.getItem('rc_token') }, body: fd });
+          const d = await res.json().catch(() => ({}));
+          if (!res.ok) throw new Error(d.error || 'Upload failed');
+          say('busMsg', `${b.reg_no}: ${d.kind_label} uploaded. The owner can download it now.`, 'ok'); file.value = ''; loadDocs();
+        } catch (e) { say('busMsg', e.message, 'bad'); }
+      };
+      async function loadDocs() {
+        const list = await api(`/admin/buses/${b.id}/documents`);
+        docs.innerHTML = '';
+        if (!list.length) docs.append(el('div', { className: 'dim', textContent: 'No documents yet.' }));
+        for (const d of list) {
+          const dl = el('button', { type: 'button', className: 'small', textContent: 'Download' });
+          dl.onclick = () => RC.download('/admin/documents/' + d.id, `${b.reg_no}-${d.kind_label}`.replace(/[^A-Za-z0-9]+/g, '-') + (d.mime === 'application/pdf' ? '.pdf' : '')).catch((e) => say('busMsg', e.message, 'bad'));
+          const rm = el('button', { type: 'button', className: 'small', textContent: 'Remove' });
+          rm.onclick = async () => {
+            if (!rm.dataset.sure) { rm.dataset.sure = 1; rm.textContent = 'Sure?'; setTimeout(() => { delete rm.dataset.sure; rm.textContent = 'Remove'; }, 4000); return; }
+            try { await api('/admin/documents/' + d.id, { method: 'DELETE' }); loadDocs(); } catch (e) { say('busMsg', e.message, 'bad'); }
+          };
+          docs.append(el('div', { className: 'row', style: 'align-items:center;border-top:1px solid var(--line);padding-top:6px' },
+            el('span', {}, el('b', { textContent: d.kind_label }), el('span', { className: 'dim', textContent: ` · from ${d.uploaded_by === 'owner' ? 'owner' : 'Routecast'} · ${d.created_at.slice(0, 10)}` })), dl, rm));
+        }
+      }
+      loadDocs().catch(() => {});
       $('busRows').append(el('div', { className: 'stat', style: 'display:flex;flex-direction:column;gap:10px' },
         el('b', { textContent: b.reg_no + (b.name ? ' · ' + b.name : ''), style: 'font-size:20px' }),
+        el('div', { className: 'dim', style: 'font-size:14px', textContent: prof || 'The owner has not filled in bus details yet.' }),
         el('div', { className: 'row' }, lab('Owner', sel), lab('Rent a month (₹)', rent), lab('Screen live from', live)),
-        el('div', { className: 'row', style: 'align-items:flex-end' }, lab('Wi-Fi name', ssid), lab('Wi-Fi password', wpw), save)));
+        el('div', { className: 'row', style: 'align-items:flex-end' }, lab('Wi-Fi name', ssid), lab('Wi-Fi password', wpw), save),
+        el('div', { className: 'label', textContent: 'Documents' }), docs,
+        el('div', { className: 'row', style: 'align-items:flex-end' }, lab('Add document', kind), lab('PDF or photo', file), up)));
     }
   }
 

@@ -226,6 +226,26 @@ const MIGRATIONS = [
     ('wifi_every','6'),
     ('summary_last_sent','');
   `,
+  // 6: bus profile kept by the owner, and the bus's documents (RC and permit from the owner, AVIS permit from Routecast).
+  `
+  ALTER TABLE buses ADD COLUMN make_model TEXT;
+  ALTER TABLE buses ADD COLUMN seats INTEGER;
+  ALTER TABLE buses ADD COLUMN permit_no TEXT;
+  ALTER TABLE buses ADD COLUMN permit_valid_to TEXT;
+  ALTER TABLE buses ADD COLUMN contact_name TEXT;
+  ALTER TABLE buses ADD COLUMN contact_phone TEXT;
+  CREATE TABLE bus_documents (
+    id INTEGER PRIMARY KEY,
+    bus_id INTEGER NOT NULL REFERENCES buses(id) ON DELETE CASCADE,
+    kind TEXT NOT NULL CHECK (kind IN ('rc','permit','avis','other')),
+    file TEXT NOT NULL,                -- stored outside the public media folder
+    mime TEXT NOT NULL,
+    original_name TEXT,
+    uploaded_by TEXT NOT NULL CHECK (uploaded_by IN ('owner','routecast')),
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+  );
+  CREATE INDEX bus_documents_bus ON bus_documents(bus_id);
+  `,
 ];
 
 function migrate(db) {

@@ -17,7 +17,7 @@ db.close();
 execFileSync('gzip', ['-f', dbOut]);
 
 const mediaOut = path.join(backupDir, `routecast-media-${stamp}.tar.gz`);
-execFileSync('tar', ['-czf', mediaOut, '-C', dataDir, 'media']);
+execFileSync('tar', ['-czf', mediaOut, '-C', dataDir, 'media', ...(fs.existsSync(path.join(dataDir, 'docs')) ? ['docs'] : [])]);
 
 const keep = 14 * 86400 * 1000;
 for (const f of fs.readdirSync(backupDir)) {
